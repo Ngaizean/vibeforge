@@ -1,0 +1,32 @@
+{
+  "name": "magpie-gpt-gemini-polish",
+  "version": "0.6.2",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "bin": {
+    "magpie-gpt-gemini-polish-setup": "./setup.mjs"
+  },
+  "files": ["index.mjs", "transport.mjs", "polish.mjs", "setup.mjs", "README.md", "LICENSE", "CHANGELOG.md", "assets/icon.png"],
+  "description": "Use one Magpie target to produce an answer and another target to edit it safely.",
+  "keywords": ["magpie", "gpt", "gemini", "polish", "responses-api"],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Ngaizean/vibeforge.git",
+    "directory": "插件/magpie-gpt-gemini-polish"
+  },
+  "homepage": "https://github.com/Ngaizean/vibeforge/tree/main/%E6%8F%92%E4%BB%B6/magpie-gpt-gemini-polish",
+  "scripts": {
+    "check": "node --check index.mjs && node --check transport.mjs && node --check polish.mjs && node --check setup.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": { "node": ">=22" },
+  "magpie": {
+    "name": "Answer Polish",
+    "icon": "https://raw.githubusercontent.com/Ngaizean/vibeforge/main/%E6%8F%92%E4%BB%B6/magpie-gpt-gemini-polish/assets/icon.png",
+    "summary": {
+      "zh": "一个目标完成任务，另一个目标整理最终答复。复用本机 Magpie 的账号。"
+    }
+  }
+}
