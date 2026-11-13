@@ -1,0 +1,157 @@
+# Magpie 答复润色桥
+
+一个面向 Magpie 的组合模型插件：一个目标负责完成任务，另一个目标只负责把已经完成的最终答复整理得更清楚。
+
+项目仓库：[Ngaizean/vibeforge](https://github.com/Ngaizean/vibeforge)，本插件位于 [`插件/magpie-gpt-gemini-polish`](https://github.com/Ngaizean/vibeforge/tree/main/%E6%8F%92%E4%BB%B6/magpie-gpt-gemini-polish) 子目录。
+
+## 设计目标
+
+这个项目解决的是“主模型能完成任务，但最终表达读起来费劲”的问题。它位于 Magpie 网关层，因此适用于通过 Magpie 使用 Responses API 的客户端。
+
+```text
+客户端
+  → 组合模型插件
+      → 答复生成目标：完整执行任务
+      → 检查最终 Responses
+      → 答复润色目标：只编辑最终正文
+  ← 返回保持协议结构的结果
+```
+
+编辑模型不会接收工具定义、工具参数、工具结果、推理数据或完整会话。它只接收最后一条用户问题的文字和 GPT 最终答复中可编辑的正文。
+
+## 处理规则
+
+插件只在 Responses 已完成、正常结束、包含最终 assistant 正文，且输出中没有工具类项目时调用 Gemini。以下情况直接透传 GPT 原文：
+
+- 工具调用、工具结果或服务器工具项目存在；
+- 输出是结构化 JSON；
+- Responses 未完成或结束原因异常；
+- 上下文压缩请求；
+- 没有可编辑的最终正文。
+
+代码块、缩进代码、行内代码、Markdown 链接、自动链接、网址、文件链接、邮件链接、引用标记、数学公式、组件围栏和 Responses annotations 会先被替换为随机占位符。Gemini 返回后，插件检查每个占位符是否恰好保留一次，并检查数字事实是否发生变化；任何检查失败都会完整返回 GPT 原文。
+
+流式响应会在最终正文开始后暂存相关事件，等待 Gemini 完成。推理、过程提示、工具相关事件和其他输出项目保持原样。编辑期间每 10 秒发送一次 SSE 注释保活；响应缓冲超过 32 MiB 时放弃编辑并继续发送原文。
+
+## 安装
+
+从开源仓库安装：
+
+```sh
+git clone https://github.com/Ngaizean/vibeforge.git
+/Applications/magpie.app/Contents/MacOS/magpie plugin add /绝对路径/vibeforge/插件/magpie-gpt-gemini-polish
+/Applications/magpie.app/Contents/MacOS/magpie plugin login gpt-gemini-polish
+```
+
+也可以直接把本地项目目录传给 `magpie plugin add`。请传入包含 `package.json`、`README.md` 和 `index.mjs` 的项目目录，不要只传入 `index.mjs`。Magpie 需要项目目录才能读取插件名称、版本、头像和 README。
+
+本机安装：
+
+```sh
+/Applications/magpie.app/Contents/MacOS/magpie plugin add /绝对路径/magpie-gpt-gemini-polish
+/Applications/magpie.app/Contents/MacOS/magpie plugin login gpt-gemini-polish
+```
+
+安装后在 Magpie 的模型选择器中选择组合模型：
+
+| 显示名称 | 模型标识 |
+| --- | --- |
+| Answer Polish | `gpt-gemini-polish/answer-polish` |
+
+插件复用 Magpie 中已有的供应商、路由组和账号，不需要新账号或新密钥。默认网关为 `http://127.0.0.1:3425`。
+
+## 初始化路由组
+
+可以运行项目中的初始化器，创建两个原生 Magpie 路由组：
+
+```sh
+node /绝对路径/magpie-gpt-gemini-polish/setup.mjs --no-auto-capture
+```
+
+初始化器会读取现有路由组和当前已暴露的 Codex 模型，然后创建：
+
+```text
+Answer Pool
+Polish Pool
+```
+
+如果名称或内部标识已经被其他路由组占用，初始化器会使用带序号的新名称和标识，不会覆盖原路由组。初始化结果会保存下来，重复运行时优先复用之前创建的路由组。
+
+默认只把初始化时已有的 Codex 模型放入答复生成池。需要自动纳入以后新增的 Codex 模型时，使用：
+
+```sh
+node /绝对路径/magpie-gpt-gemini-polish/setup.mjs --auto-capture
+```
+
+这个选项使用 `codex/*` 匹配规则。再次使用 `--no-auto-capture` 时，只会移除自动匹配规则，不会删除池中已有或用户手动添加的模型。
+
+初始化完成后，用户可以直接在 Magpie 的路由组页面管理两个池子的成员。插件会把实际创建的两个内部标识保存为 `answerTarget` 和 `editorTarget`。
+
+## 目标配置
+
+插件不在内部登录供应商，也不要求两端使用特定厂商。两端都使用 Magpie 的完整目标标识：
+
+```text
+answerTarget = group/polish-bridge-answer
+editorTarget = group/polish-bridge-editor
+```
+
+`answerTarget` 是生成待润色答复的目标，`editorTarget` 是整理最终答复的目标。`{model}` 会被当前组合模型名替换；如果目标是路由组，也可以直接写固定目标：
+
+```text
+answerTarget = group/my-answer-route
+editorTarget = group/my-editor-route
+```
+
+可以在 Magpie 插件选项中设置，也可以使用命令行传入 JSON：
+
+```sh
+/Applications/magpie.app/Contents/MacOS/magpie plugin options /绝对路径/magpie-gpt-gemini-polish \
+  '{"answerTarget":"group/my-answer-route","editorTarget":"group/my-editor-route","polishEffort":"low"}'
+```
+
+目标由 Magpie 负责解析账号、路由和供应商。答复生成目标需要支持 Responses API、工具调用和流式事件；答复润色目标需要支持 `/v1/chat/completions` 文本请求。插件不读取或保存这些目标的账号凭证。
+
+`Answer Polish` 为答复生成模型提供 `low`、`medium`、`high`、`xhigh`、`max` 和 `ultra` 六档推理强度。Codex 中选择的档位会随请求传给 `answerTarget`，由其中的供应商模型处理。路由组里的模型需要支持相应档位；不支持的供应商可能降级或拒绝请求。`fast` 属于服务速度档位，不属于推理强度，插件会随原始请求透传。
+
+润色模型另有独立的 `polishEffort` 选项，默认是 `provider`，表示不发送推理强度参数，完全跟随供应商和模型自身设置。用户明确选择后，可设置为 `low`、`medium` 或 `high`。插件不发送 `temperature`，因此也不会覆盖润色模型的温度默认值。
+
+如果需要移除，请先切回普通模型，再执行：
+
+```sh
+/Applications/magpie.app/Contents/MacOS/magpie plugin rm /绝对路径/magpie-gpt-gemini-polish
+```
+
+## 项目结构
+
+- `index.mjs`：注册 Magpie 供应商、组合模型和本机认证入口。
+- `transport.mjs`：转发 GPT Responses，筛选候选最终回答，处理整包和流式响应。
+- `polish.mjs`：编辑提示词、用户问题提取、内容保护、annotations 位置修复和完整性校验。
+- `setup.mjs`：初始化原生 Magpie 路由组，处理命名冲突和模型纳入策略。
+- `test/plugin.test.mjs`：协议和边界测试。
+- `test/setup.test.mjs`：初始化器的冲突、快照和自动纳入测试。
+
+插件不保存回答正文。Magpie 网关没有跨客户端统一的聊天展示层，因此无法像 DeepSeek Harness 的“说人话”插件那样把原文折叠、把润色版放在原文位置下方。这里选择让编辑失败时原文完整回退，并把所有编辑结果只保留在当前请求内，避免额外扩大敏感内容的本地存储范围。Magpie 自己保存的供应商配置仍按宿主规则持久化。
+
+数字检查和占位符检查可以阻止许多机械性损坏，但不能数学上证明自然语言语义完全一致。重要结论仍应以普通 GPT 原文或原客户端记录为准。
+
+## 开发与验证
+
+项目不依赖第三方运行包，测试使用 Node.js 22 或更新版本：
+
+```sh
+npm run check
+npm test
+```
+
+本地测试覆盖流式和整包 Responses、推理与过程内容透传、各种工具类输出旁路、结构化输出旁路、上下文压缩旁路、代码和富文本保护、引用位置修复、数字完整性、网络失败、超时、取消和并发隔离。
+
+## 隐私与费用
+
+GPT 和 Gemini 仍由 Magpie 中配置的远端服务提供。插件只把最后用户问题和最终答复正文发送给编辑模型，不发送完整上下文、工具定义或工具日志。日志只记录 `polished` 或固定的回退原因，不记录提示词、回答正文或密钥。
+
+一次组合请求会产生一次答复生成请求和一次答复编辑请求。组合模型自身标价设为零，实际费用和用量由两个目标背后的供应商承担。
+
+## 许可证
+
+MIT License，见 [LICENSE](./LICENSE)。

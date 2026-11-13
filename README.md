@@ -7,6 +7,8 @@
 
 ```
 vibeforge/
+├── 插件/                     # Magpie 插件
+│   └── magpie-gpt-gemini-polish/  # Answer Polish：完成答复后的文字润色桥
 └── workflows/                 # 动态工作流（每个工作流一个子目录）
     └── shopping-scout/        # 网购参谋：五平台并行侦察选品
         ├── shopping-scout.dwf.ts        # 工作流本体（真正的运行时根源）
@@ -16,6 +18,12 @@ vibeforge/
         └── scripts/
             └── notify.sh                # 求助必达通知（macOS 通知+语音）
 ```
+
+## Magpie 插件
+
+[`插件/magpie-gpt-gemini-polish`](./插件/magpie-gpt-gemini-polish) 是一个面向 Magpie 的答复润色桥：先由用户配置的路由组完成任务，再把最终文字交给另一个路由组整理表达。工具调用、工具结果、推理过程和中间消息不会送入润色模型；代码、链接、引用和数学公式会受到保护。
+
+安装与配置说明见 [`插件/magpie-gpt-gemini-polish/README.md`](./插件/magpie-gpt-gemini-polish/README.md)。
 
 ## shopping-scout（网购参谋）
 
