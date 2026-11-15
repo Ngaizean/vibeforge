@@ -1,0 +1,18 @@
+body { padding: 8px 0; }
+label { display: block; font-weight: 600; margin-bottom: 6px; }
+textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 280px;
+  max-height: 1200px;
+  resize: vertical;
+  line-height: 1.65;
+  padding: 12px;
+}
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+button { padding: 6px 14px; cursor: pointer; }
+button.primary { background: var(--magpie-accent, #a8b1ff); color: var(--magpie-accent-fg, #101324); border-color: transparent; }
+button:disabled { cursor: default; }
+#prompt-status { min-height: 1.5em; margin: 8px 0 0; color: var(--magpie-muted, GrayText); }
+#prompt-status[data-error="true"] { color: var(--magpie-red, #d44); }

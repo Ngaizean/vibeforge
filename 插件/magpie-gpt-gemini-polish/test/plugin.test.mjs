@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import plugin from "../index.mjs";
 import { createPolishFetch, readSSE, PROVIDER } from "../transport.mjs";
 import { protect } from "../polish.mjs";
+import { DEFAULT_POLISH_PROMPT } from "../prompt.mjs";
 
 const textPart = text => ({ type: "output_text", text, annotations: [] });
 const message = (text, phase = "final_answer", id = "msg_final") => ({
@@ -80,9 +81,67 @@ test("plugin advertises one generic Responses model and connects without another
     max: { reasoningEffort: "max" },
     ultra: { reasoningEffort: "ultra" },
   });
-  assert.deepEqual(hooks.auth.options.map(option => option.key),
-    ["answerTarget", "editorTarget", "autoCaptureAnswerModels", "polishEffort"]);
   assert.equal((await (await hooks.auth.methods[0].authorize()).callback()).type, "success");
+});
+
+test("the complete default prompt is the sole editor system message", async () => {
+  const ctx = setup(Response.json(response([message("复杂表述：默认提示词。")])));
+  await run(ctx, { stream: false });
+  assert.equal(ctx.calls[1].body.messages[0].content, DEFAULT_POLISH_PROMPT);
+  assert.deepEqual(ctx.calls[1].body.messages.map(m => m.role), ["system", "user"]);
+});
+
+test("custom prompt replaces the full default verbatim without changing answer generation", async () => {
+  const polishPrompt = "  请保留原意，改成自然的叙述。\n\n只返回正文。 <自定义> 🪶\n";
+  const ctx = setup(Response.json(response([message("复杂表述：定制提示词。")])),
+    s => s.replace("复杂表述", "清楚解释"), { polishPrompt });
+  const request = {
+    model: "answer-polish", stream: false, input: "请解释原因",
+    instructions: "回答模型原有的指令", temperature: 0.7,
+    reasoning: { effort: "ultra" }, service_tier: "priority",
+  };
+  await run(ctx, request);
+  assert.deepEqual(ctx.calls[0].body, { ...request, model: "group/polish-bridge-answer" });
+  assert.equal(ctx.calls[1].body.messages[0].content, polishPrompt);
+  assert.equal(ctx.calls[1].body.messages.length, 2);
+  assert.equal("temperature" in ctx.calls[1].body, false);
+  assert.equal("reasoning_effort" in ctx.calls[1].body, false);
+});
+
+test("saved Magpie options reach the auth loader and the next loaded request", async t => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    if (body.model === "group/user-answer") return Response.json(response([message("最终答复。")]));
+    return Response.json({ choices: [{ finish_reason: "stop", message: { content: "最终答复。" } }] });
+  });
+  for (const polishPrompt of ["第一份完整提示词。", "第二份提示词。\n保持换行。", DEFAULT_POLISH_PROMPT]) {
+    const saved = { answerTarget: "group/user-answer", editorTarget: "group/user-editor", polishPrompt };
+    const hooks = await plugin({}, saved);
+    const loader = await hooks.auth.loader(() => ({}), { options: { polishPrompt: "旧的供应商元数据" } });
+    await run({ fetch: loader.fetch }, { stream: false });
+    assert.equal(calls.at(-2).model, saved.answerTarget);
+    assert.equal(calls.at(-1).model, saved.editorTarget);
+    assert.equal(calls.at(-1).messages[0].content, polishPrompt);
+  }
+});
+
+test("blank or invalid custom prompts fail explicitly instead of injecting hidden defaults", () => {
+  for (const polishPrompt of ["", " \n ", null, 1, {}]) {
+    assert.throws(() => createPolishFetch({ polishPrompt }), /polish-prompt-required/);
+  }
+});
+
+test("custom prompts cannot route tool operations through the editor or bypass content checks", async () => {
+  const tool = { type: "function_call", id: "call", name: "write_file", arguments: '{"path":"a.txt"}' };
+  const r = response([message("执行工具。"), tool]);
+  const ctx = setup(Response.json(r), s => s, { polishPrompt: "请重写全部内容。" });
+  assert.deepEqual(await (await run(ctx, { stream: false })).json(), r);
+  assert.equal(ctx.calls.length, 1);
+  const final = response([message("耗时 30 秒，参考 [文档](https://example.com)。")]);
+  const damaged = setup(Response.json(final), () => "耗时 40 秒。", { polishPrompt: "请重写全部内容。" });
+  assert.deepEqual(await (await run(damaged, { stream: false })).json(), final);
 });
 
 test("streaming: rewrite final text consistently and preserve commentary, reasoning and usage", async () => {

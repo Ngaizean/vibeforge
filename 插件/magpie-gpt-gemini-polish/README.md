@@ -103,7 +103,7 @@ answerTarget = group/my-answer-route
 editorTarget = group/my-editor-route
 ```
 
-可以在 Magpie 插件选项中设置，也可以使用命令行传入 JSON：
+池子的成员在 Magpie 路由组页面管理。需要更换绑定的目标或指定润色推理强度时，使用命令行传入 JSON（该命令替换整份选项；修改已有配置时应一并保留 `polishPrompt` 等字段）：
 
 ```sh
 /Applications/magpie.app/Contents/MacOS/magpie plugin options /绝对路径/magpie-gpt-gemini-polish \
@@ -116,6 +116,18 @@ editorTarget = group/my-editor-route
 
 润色模型另有独立的 `polishEffort` 选项，默认是 `provider`，表示不发送推理强度参数，完全跟随供应商和模型自身设置。用户明确选择后，可设置为 `low`、`medium` 或 `high`。插件不发送 `temperature`，因此也不会覆盖润色模型的温度默认值。
 
+## 自定义完整润色提示词
+
+打开 **Magpie → 供应商 → 右键 Answer Polish → Answer Polish 润色提示词**，进入 Magpie 内的编辑页面；也可以从侧边栏的 **Answer Polish 设置** 进入同一个编辑器。编辑框会显示当前完整提示词；尚未自定义时，预填插件默认值。修改后点击 **保存提示词**，后续请求就会使用保存的内容。**恢复默认** 会将默认提示词填回编辑框，再点击 **保存提示词** 生效。
+
+编辑框里的全文就是插件发送给润色模型的唯一系统提示词。自定义内容整体替换默认值，不在前后追加固定的隐藏指令；换行和首尾空白原样保留。默认提示词的唯一源码是 [`prompt.mjs`](./prompt.mjs)，包含忠于原意、表达风格、占位符保留和只输出正文等要求，这些文字都可以修改。
+
+用户问题与待润色正文仍以数据形式放在另一条用户消息中。工具旁路、代码和链接占位符、数字检查与失败回退是程序逻辑，不属于注入提示词。若自定义提示词导致占位符或数字被破坏，程序会返回原文。回答模型收到的请求及两端供应商默认采样参数保持原有行为。
+
+提示词以 `polishPrompt` 保存到 Magpie 管理的插件选项。面板只修改这个字段，保留现有路由目标、推理强度等选项；重新运行路由组初始化器也会保留它。清空提示词不能保存，避免无意移除编辑要求。保存由 Magpie 的插件选项接口处理并重新加载插件，无需重新登录模型账号。
+
+插件使用 Magpie 原生页面、供应商菜单与面板扩展。0.1.3078 的供应商编辑器在订阅账号分支提前返回，没有挂载 `provider` 面板，因此此版本通过供应商右键菜单或侧边栏进入；不需要修改 Magpie。支持该面板的宿主也会在供应商设置中显示同一个编辑器。宿主把菜单动作和面板提供给所有供应商：菜单名称明确标注 Answer Polish，其他供应商的面板只显示提示，不提供编辑入口。提示词使用编辑器内的保存按钮，独立于供应商页面底部的保存按钮。
+
 如果需要移除，请先切回普通模型，再执行：
 
 ```sh
@@ -126,10 +138,14 @@ editorTarget = group/my-editor-route
 
 - `index.mjs`：注册 Magpie 供应商、组合模型和本机认证入口。
 - `transport.mjs`：转发 GPT Responses，筛选候选最终回答，处理整包和流式响应。
-- `polish.mjs`：编辑提示词、用户问题提取、内容保护、annotations 位置修复和完整性校验。
+- `polish.mjs`：润色请求、用户问题提取、内容保护、annotations 位置修复和完整性校验。
+- `prompt.mjs`：完整默认提示词和自定义提示词校验。
+- `settings/`：供应商设置面板；`default-prompt.js` 由默认提示词源码生成。
+- `scripts/build-panel.mjs`：生成面板使用的默认提示词，无第三方构建依赖。
 - `setup.mjs`：初始化原生 Magpie 路由组，处理命名冲突和模型纳入策略。
 - `test/plugin.test.mjs`：协议和边界测试。
 - `test/setup.test.mjs`：初始化器的冲突、快照和自动纳入测试。
+- `test/settings.test.mjs`：提示词面板的保存、恢复、失败处理和配置保留测试。
 
 插件不保存回答正文。Magpie 网关没有跨客户端统一的聊天展示层，因此无法像 DeepSeek Harness 的“说人话”插件那样把原文折叠、把润色版放在原文位置下方。这里选择让编辑失败时原文完整回退，并把所有编辑结果只保留在当前请求内，避免额外扩大敏感内容的本地存储范围。Magpie 自己保存的供应商配置仍按宿主规则持久化。
 
@@ -140,11 +156,14 @@ editorTarget = group/my-editor-route
 项目不依赖第三方运行包，测试使用 Node.js 22 或更新版本：
 
 ```sh
+npm run build
 npm run check
 npm test
 ```
 
-本地测试覆盖流式和整包 Responses、推理与过程内容透传、各种工具类输出旁路、结构化输出旁路、上下文压缩旁路、代码和富文本保护、引用位置修复、数字完整性、网络失败、超时、取消和并发隔离。
+修改 `prompt.mjs` 后运行 `npm run build`，并提交生成的 `settings/default-prompt.js`；测试会检查前端默认值与运行时一致。`npm pack` 会自动执行构建。
+
+本地测试覆盖流式和整包 Responses、推理与过程内容透传、各种工具类输出旁路、结构化输出旁路、上下文压缩旁路、代码和富文本保护、引用位置修复、数字完整性、网络失败、超时、取消和并发隔离，以及完整提示词替换和保存链路。
 
 ## 隐私与费用
 

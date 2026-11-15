@@ -131,7 +131,9 @@ function run(binary, args) {
   if (result.error) throw result.error;
   if (result.status !== 0) {
     const detail = (result.stderr || result.stdout || "").trim();
-    throw new Error(`magpie-command-failed:${args.join(" ")}${detail ? `: ${detail}` : ""}`);
+    const label = args[0] === "plugin" && args[1] === "options" && args.length > 3
+      ? `${args.slice(0, 3).join(" ")} <options>` : args.join(" ");
+    throw new Error(`magpie-command-failed:${label}${detail ? `: ${detail}` : ""}`);
   }
   return result.stdout || "";
 }
@@ -224,6 +226,11 @@ async function main() {
     return;
   }
 
+  // Read before changing the groups; a failed read must not erase saved prompts.
+  const savedOptions = JSON.parse(run(options.magpie, ["plugin", "options", options.plugin])) ?? {};
+  if (!savedOptions || typeof savedOptions !== "object" || Array.isArray(savedOptions)) {
+    throw new Error("invalid-plugin-options");
+  }
   for (const args of allCommands) run(options.magpie, args);
   const nextState = {
     version: 1,
@@ -234,7 +241,7 @@ async function main() {
     autoCaptureAnswerModels: autoCapture,
   };
   saveState(options.state, nextState);
-  run(options.magpie, ["plugin", "options", options.plugin, JSON.stringify(plan.options)]);
+  run(options.magpie, ["plugin", "options", options.plugin, JSON.stringify({ ...savedOptions, ...plan.options })]);
   console.log("初始化完成。");
   console.log(`answerTarget = ${plan.options.answerTarget}`);
   console.log(`editorTarget = ${plan.options.editorTarget}`);
