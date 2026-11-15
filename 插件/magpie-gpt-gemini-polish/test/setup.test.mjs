@@ -1,5 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import {
   answerMembers,
   buildCaptureCommand,
@@ -117,3 +122,34 @@ test("setup plan stores stable targets and synchronizes an existing pair", () =>
     autoCaptureAnswerModels: true,
   });
 });
+
+for (const initial of [null, { polishPrompt: "用户完整提示词。\n保留换行。", polishEffort: "high" }]) {
+test(initial ? "rerunning setup preserves a saved prompt and unrelated plugin options"
+  : "setup accepts a fresh installation with no saved plugin options", t => {
+  const dir = mkdtempSync(join(tmpdir(), "polish-setup-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const binary = join(dir, "magpie");
+  const saved = join(dir, "options.json");
+  writeFileSync(saved, JSON.stringify(initial));
+  writeFileSync(binary, `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "groups") console.log("");
+else if (args[0] === "provider") console.log("  codex/test-model  Test");
+else if (args[0] === "plugin" && args[1] === "options") {
+  if (args[3]) fs.writeFileSync(${JSON.stringify(saved)}, args[3]);
+  else console.log(fs.readFileSync(${JSON.stringify(saved)}, "utf8"));
+}
+`, { mode: 0o755 });
+  const run = spawnSync(process.execPath, [
+    fileURLToPath(new URL("../setup.mjs", import.meta.url)),
+    "--magpie", binary, "--state", join(dir, "state.json"), "--no-auto-capture",
+  ], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  const options = JSON.parse(readFileSync(saved, "utf8"));
+  assert.equal(options.polishPrompt, initial?.polishPrompt);
+  assert.equal(options.polishEffort, initial?.polishEffort);
+  assert.equal(options.answerTarget, "group/polish-bridge-answer");
+  assert.equal(options.editorTarget, "group/polish-bridge-editor");
+});
+}

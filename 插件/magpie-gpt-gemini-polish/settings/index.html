@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>润色提示词</title>
+  <link rel="stylesheet" href="settings.css">
+  <script src="_magpie/bridge.js" defer></script>
+  <script src="default-prompt.js" defer></script>
+  <script src="settings.js" defer></script>
+</head>
+<body>
+  <p id="elsewhere" class="muted" hidden>请在 Answer Polish 供应商设置中编辑润色提示词。</p>
+  <form id="prompt-form" hidden>
+    <label for="polish-prompt">完整润色提示词</label>
+    <p id="prompt-help" class="muted">下面是发送给润色模型的完整系统提示词。修改后整体替换；保存后用于后续请求。</p>
+    <textarea id="polish-prompt" rows="18" spellcheck="false" aria-describedby="prompt-help" disabled></textarea>
+    <div class="actions">
+      <button id="save-prompt" class="primary" type="submit" disabled>保存提示词</button>
+      <button id="reset-prompt" type="button" disabled>恢复默认</button>
+    </div>
+  </form>
+  <p id="prompt-status" role="status" aria-live="polite">正在读取提示词…</p>
+</body>
+</html>

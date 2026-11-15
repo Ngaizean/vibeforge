@@ -8,42 +8,9 @@ const models = {
   },
 };
 
-const targetOptions = [
-  {
-    key: "answerTarget",
-    label: "答复生成目标",
-    description: "生成待润色答复的 Magpie 模型或路由组。可用 {model} 引用当前组合模型名。",
-    default: DEFAULTS.answerTarget,
-    labels: { zh: "答复生成目标" },
-    descriptions: { zh: "生成待润色答复的 Magpie 模型或路由组。可用 {model} 引用当前组合模型名。" },
-  },
-  {
-    key: "editorTarget",
-    label: "答复润色目标",
-    description: "整理最终答复的 Magpie 模型或路由组，必须支持文本编辑请求。",
-    default: DEFAULTS.editorTarget,
-    labels: { zh: "答复润色目标" },
-    descriptions: { zh: "整理最终答复的 Magpie 模型或路由组，必须支持文本编辑请求。" },
-  },
-  {
-    key: "autoCaptureAnswerModels",
-    label: "自动纳入后续答复模型",
-    description: "由初始化器控制是否把以后新增的答复供应商模型自动加入答复生成池。",
-    default: false,
-    labels: { zh: "自动纳入后续答复模型" },
-    descriptions: { zh: "由初始化器控制是否把以后新增的答复供应商模型自动加入答复生成池。" },
-  },
-  {
-    key: "polishEffort",
-    label: "润色强度",
-    description: "控制润色目标的推理强度，默认跟随供应商和模型自身设置。",
-    default: "provider",
-    labels: { zh: "润色强度" },
-    descriptions: { zh: "控制润色目标的推理强度，默认跟随供应商和模型自身设置。" },
-  },
-];
-
-export default async () => ({
+// Magpie passes plugins.json options as the factory's second argument.
+// auth.loader's provider.options contains provider metadata, not these settings.
+export default async (_input, pluginOptions = {}) => ({
   async config(config) {
     config.provider ??= {};
     config.provider[PROVIDER] = {
@@ -70,7 +37,6 @@ export default async () => ({
     provider: PROVIDER,
     single: true,
     maxConcurrency: 16,
-    options: targetOptions,
     methods: [{
       type: "oauth",
       label: "使用本机 Magpie 已有账号",
@@ -84,10 +50,11 @@ export default async () => ({
       },
     }],
     async loader(_getAuth, provider) {
+      const settings = { ...provider?.options, ...pluginOptions };
       return {
         apiKey: "magpie-local",
-        baseURL: `${DEFAULTS.gateway}/v1`,
-        fetch: createPolishFetch(provider.options),
+        baseURL: `${settings.gateway ?? DEFAULTS.gateway}/v1`,
+        fetch: createPolishFetch(settings),
       };
     },
   },

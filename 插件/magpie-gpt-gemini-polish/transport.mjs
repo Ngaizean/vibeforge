@@ -1,4 +1,5 @@
 import { polishPart, lastQuestion, structured } from "./polish.mjs";
+import { resolvePolishPrompt } from "./prompt.mjs";
 
 export const PROVIDER = "gpt-gemini-polish";
 export const DEFAULTS = {
@@ -197,6 +198,7 @@ function streamResponse(upstream, body, options, controller, fetcher, log) {
 
 export function createPolishFetch(settings = {}, dependencies = {}) {
   const options = { ...DEFAULTS, ...settings };
+  options.polishPrompt = resolvePolishPrompt(options.polishPrompt);
   const gateway = new URL(options.gateway);
   if (!["127.0.0.1", "localhost", "[::1]"].includes(gateway.hostname) ||
       gateway.protocol !== "http:" || gateway.username || gateway.password) {
