@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import plugin from "../index.mjs";
 import { createPolishFetch, readSSE, PROVIDER } from "../transport.mjs";
 import { protect } from "../polish.mjs";
-import { DEFAULT_POLISH_PROMPT } from "../prompt.mjs";
+import { DEFAULT_POLISH_PROMPT, DEFAULT_POLISH_PROMPT_NUMBERS } from "../prompt.mjs";
 
 const textPart = text => ({ type: "output_text", text, annotations: [] });
 const message = (text, phase = "final_answer", id = "msg_final") => ({
@@ -87,8 +87,12 @@ test("plugin advertises one generic Responses model and connects without another
 test("the complete default prompt is the sole editor system message", async () => {
   const ctx = setup(Response.json(response([message("复杂表述：默认提示词。")])));
   await run(ctx, { stream: false });
-  assert.equal(ctx.calls[1].body.messages[0].content, DEFAULT_POLISH_PROMPT);
+  assert.equal(ctx.calls[1].body.messages[0].content, DEFAULT_POLISH_PROMPT_NUMBERS);
   assert.deepEqual(ctx.calls[1].body.messages.map(m => m.role), ["system", "user"]);
+  const full = setup(Response.json(response([message("复杂表述：默认提示词。")])),
+    undefined, { guardMode: "full" });
+  await run(full, { stream: false });
+  assert.equal(full.calls[1].body.messages[0].content, DEFAULT_POLISH_PROMPT);
 });
 
 test("custom prompt replaces the full default verbatim without changing answer generation", async () => {
@@ -106,6 +110,24 @@ test("custom prompt replaces the full default verbatim without changing answer g
   assert.equal(ctx.calls[1].body.messages.length, 2);
   assert.equal("temperature" in ctx.calls[1].body, false);
   assert.equal("reasoning_effort" in ctx.calls[1].body, false);
+});
+
+test("guard modes can keep independent custom prompts", async () => {
+  for (const mode of ["full", "numbers", "off"]) {
+    const prompt = `${mode} 专用提示词。`;
+    const r = response([message("复杂表述：分档提示词。")]);
+    const ctx = setup(Response.json(r), s => s, {
+      guardMode: mode,
+      polishPrompts: { full: "full 专用提示词。", numbers: "numbers 专用提示词。", off: "off 专用提示词。" },
+    });
+    await run(ctx, { stream: false });
+    assert.equal(ctx.calls[1].body.messages[0].content, prompt);
+  }
+});
+
+test("invalid per-mode prompt options fail before a request is sent", () => {
+  assert.throws(() => createPolishFetch({ polishPrompts: [] }), /polish-prompts-required/);
+  assert.throws(() => createPolishFetch({ polishPrompts: { off: "" } }), /polish-prompt-required/);
 });
 
 test("saved Magpie options reach the auth loader and the next loaded request", async t => {
@@ -173,6 +195,26 @@ test("streaming: rewrite final text consistently and preserve commentary, reason
   assert.equal("max_tokens" in ctx.calls[1].body, false);
   assert.equal(ctx.calls[1].body.messages.length, 2);
   assert.deepEqual(ctx.logs, [["polished"]]);
+});
+
+test("streaming in-progress final items are buffered before rewriting", async () => {
+  const r = response([message("复杂表述：耗时 30 秒。")]);
+  const frames = framesFor(r);
+  const added = frames.find(frame => frame.type === "response.output_item.added");
+  added.item.status = "in_progress";
+  const ctx = setup(sse(frames));
+  const output = await collect(await run(ctx));
+  const done = output.find(frame => frame.type === "response.completed").response;
+  assert.equal(done.output[0].content[0].text, "清楚解释：耗时 30 秒。");
+  assert.equal(output.find(frame => frame.type === "response.output_text.done").text,
+    "清楚解释：耗时 30 秒。");
+  assert.deepEqual(ctx.logs, [["polished"]]);
+});
+
+test("a gateway trailing slash is normalized for the provider loader", async () => {
+  const hooks = await plugin({}, { gateway: "http://127.0.0.1:3425/" });
+  const loaded = await hooks.auth.loader(() => ({}), { options: {} });
+  assert.equal(loaded.baseURL, "http://127.0.0.1:3425/v1");
 });
 
 test("configured answer and editor targets can use fixed route groups", async () => {

@@ -1,5 +1,5 @@
 import { polishPart, lastQuestion, structured } from "./polish.mjs";
-import { resolvePolishPrompt } from "./prompt.mjs";
+import { validatePolishPrompts } from "./prompt.mjs";
 
 export const PROVIDER = "gpt-gemini-polish";
 export const DEFAULTS = {
@@ -8,6 +8,12 @@ export const DEFAULTS = {
   editorTarget: "group/polish-bridge-editor",
   polishEffort: "provider",
   polishTimeoutSeconds: 180,
+  polishRetries: 1,
+  guardMode: "numbers",
+  allowAddedNumerals: false,
+  fallbackEditorTarget: "",
+  debugRejections: false,
+  debugDir: "",
 };
 const MODELS = new Set(["answer-polish"]);
 const POLISH_EFFORTS = new Set(["provider", "low", "medium", "high"]);
@@ -23,9 +29,10 @@ const isToolItem = item => {
   return typeof type === "string" &&
     (TOOL_ITEM_TYPES.has(type) || /(?:^|_)(?:call|tool)(?:_|$)/.test(type));
 };
-const isCandidate = item => item?.type === "message" && item.role === "assistant" &&
-  (!item.status || item.status === "completed") &&
+const isPotentialCandidate = item => item?.type === "message" && item.role === "assistant" &&
   (!item.phase || item.phase === "final_answer");
+const isCandidate = item => isPotentialCandidate(item) &&
+  (!item.status || item.status === "completed");
 
 function targetTemplate(value, kind) {
   if (typeof value !== "string" || !value.trim()) throw new Error(`${kind}-target-required`);
@@ -38,6 +45,16 @@ export function resolveTarget(value, model, kind) {
   const target = targetTemplate(value, kind).replaceAll("{model}", model);
   if (!/^[^\s/]+\/\S+$/.test(target)) throw new Error(`${kind}-target-invalid`);
   return target;
+}
+
+export function normalizeGateway(value) {
+  const gateway = new URL(value);
+  if (!["127.0.0.1", "localhost", "[::1]"].includes(gateway.hostname) ||
+      gateway.protocol !== "http:" || gateway.username || gateway.password ||
+      gateway.pathname !== "/") {
+    throw new Error("gateway-must-be-local");
+  }
+  return gateway.origin;
 }
 
 async function transformResponse(response, body, options, signal, fetcher, log) {
@@ -139,10 +156,12 @@ function rewriteEvents(events, result) {
 
 function streamResponse(upstream, body, options, controller, fetcher, log) {
   const signal = controller.signal;
+  let ended = false;
+  let cancelled = false;
+  let heartbeat;
   const stream = new ReadableStream({
     async start(output) {
       let sequence = 0, buffered = null, bytes = 0, bypass = structured(body);
-      let ended = false;
       const emit = frame => {
         if (!frame.json) output.enqueue(encoder.encode(frame.raw));
         else {
@@ -152,8 +171,8 @@ function streamResponse(upstream, body, options, controller, fetcher, log) {
         }
       };
       // Keep the connection responsive while GPT or Gemini is generating.
-      const heartbeat = setInterval(() => {
-        if (!ended) output.enqueue(encoder.encode(": gpt-gemini-polish\n\n"));
+      heartbeat = setInterval(() => {
+        if (!ended && !cancelled) output.enqueue(encoder.encode(": gpt-gemini-polish\n\n"));
       }, 10000);
       heartbeat.unref?.();
       try {
@@ -161,11 +180,11 @@ function streamResponse(upstream, body, options, controller, fetcher, log) {
           signal.throwIfAborted();
           const event = frame.json;
           if (!bypass && buffered === null &&
-              ((event?.type === "response.output_item.added" && isCandidate(event.item)) ||
+              ((event?.type === "response.output_item.added" && isPotentialCandidate(event.item)) ||
                event?.type === "response.completed")) buffered = [];
           if (buffered === null) { emit(frame); continue; }
           buffered.push(frame);
-          bytes += frame.raw.length;
+          bytes += encoder.encode(frame.raw).byteLength;
           if (bytes > 32 * 1024 * 1024) {
             log("fallback", "response-buffer-limit");
             for (const f of buffered) emit(f);
@@ -178,16 +197,21 @@ function streamResponse(upstream, body, options, controller, fetcher, log) {
         }
         if (buffered) for (const f of buffered) emit(f);
         ended = true;
-        output.close();
+        if (!cancelled) output.close();
       } catch (error) {
         ended = true;
-        output.error(error);
+        if (!cancelled) output.error(error);
       } finally {
         ended = true;
         clearInterval(heartbeat);
       }
     },
-    cancel(reason) { controller.abort(reason); },
+    cancel(reason) {
+      cancelled = true;
+      ended = true;
+      clearInterval(heartbeat);
+      controller.abort(reason);
+    },
   });
   return new Response(stream, { status: upstream.status, headers: {
     "content-type": "text/event-stream; charset=utf-8",
@@ -198,14 +222,23 @@ function streamResponse(upstream, body, options, controller, fetcher, log) {
 
 export function createPolishFetch(settings = {}, dependencies = {}) {
   const options = { ...DEFAULTS, ...settings };
-  options.polishPrompt = resolvePolishPrompt(options.polishPrompt);
-  const gateway = new URL(options.gateway);
-  if (!["127.0.0.1", "localhost", "[::1]"].includes(gateway.hostname) ||
-      gateway.protocol !== "http:" || gateway.username || gateway.password) {
-    throw new Error("gateway-must-be-local");
-  }
-  options.gateway = gateway.origin;
+  options.gateway = normalizeGateway(options.gateway);
   options.polishTimeoutSeconds = Math.max(10, Math.min(600, Number(options.polishTimeoutSeconds) || 180));
+  options.polishRetries = Math.max(0, Math.min(2, Number.isFinite(Number(options.polishRetries))
+    ? Math.trunc(Number(options.polishRetries)) : 1));
+  const GUARD_MODES = new Set(["full", "numbers", "off"]);
+  options.guardMode = GUARD_MODES.has(options.guardMode) ? options.guardMode : "numbers";
+  if (options.polishPrompts === undefined && options.polishPrompt !== undefined &&
+      (typeof options.polishPrompt !== "string" || !options.polishPrompt.trim())) {
+    throw new Error("polish-prompt-required");
+  }
+  validatePolishPrompts(options.polishPrompts);
+  options.allowAddedNumerals = options.allowAddedNumerals === true;
+  options.fallbackEditorTarget = typeof options.fallbackEditorTarget === "string"
+    ? options.fallbackEditorTarget.trim() : "";
+  if (options.fallbackEditorTarget) targetTemplate(options.fallbackEditorTarget, "fallback-editor");
+  options.debugRejections = options.debugRejections === true;
+  options.debugDir = typeof options.debugDir === "string" ? options.debugDir.trim() : "";
   if (!POLISH_EFFORTS.has(options.polishEffort)) throw new Error("polish-effort-invalid");
   targetTemplate(options.answerTarget, "answer");
   targetTemplate(options.editorTarget, "editor");
@@ -225,6 +258,8 @@ export function createPolishFetch(settings = {}, dependencies = {}) {
       ...options,
       answerTarget: resolveTarget(options.answerTarget, model, "answer"),
       editorTarget: resolveTarget(options.editorTarget, model, "editor"),
+      fallbackEditorTarget: options.fallbackEditorTarget
+        ? resolveTarget(options.fallbackEditorTarget, model, "fallback-editor") : "",
     };
     const controller = new AbortController();
     const abort = () => controller.abort(request.signal.reason);

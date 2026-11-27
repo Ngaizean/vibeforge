@@ -12,7 +12,14 @@
 <body>
   <p id="elsewhere" class="muted" hidden>请在 Answer Polish 供应商设置中编辑润色提示词。</p>
   <form id="prompt-form" hidden>
-    <label for="polish-prompt">完整润色提示词</label>
+    <label for="guard-mode">保护档位</label>
+    <select id="guard-mode" aria-describedby="mode-help">
+      <option value="full">full · 完整保护</option>
+      <option value="numbers">numbers · 只核对数字</option>
+      <option value="off">off · 完全放开</option>
+    </select>
+    <p id="mode-help" class="muted">每个档位可以保存独立提示词。切换档位会显示该档位的默认或已保存提示词。</p>
+    <label for="polish-prompt">当前档位的完整提示词</label>
     <p id="prompt-help" class="muted">下面是发送给润色模型的完整系统提示词。修改后整体替换；保存后用于后续请求。</p>
     <textarea id="polish-prompt" rows="18" spellcheck="false" aria-describedby="prompt-help" disabled></textarea>
     <div class="actions">

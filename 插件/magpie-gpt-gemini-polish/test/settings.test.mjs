@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
-import { DEFAULT_POLISH_PROMPT } from "../prompt.mjs";
+import { DEFAULT_POLISH_PROMPT, DEFAULT_POLISH_PROMPT_NUMBERS, DEFAULT_POLISH_PROMPT_OFF } from "../prompt.mjs";
 
 const source = readFileSync(new URL("../settings/settings.js", import.meta.url), "utf8");
 const defaults = readFileSync(new URL("../settings/default-prompt.js", import.meta.url), "utf8");
@@ -11,7 +11,7 @@ async function openPanel(initial = {}, provider = "gpt-gemini-polish") {
   let stored = structuredClone(initial);
   const writes = [];
   const elements = new Map();
-  for (const id of ["prompt-form", "polish-prompt", "save-prompt", "reset-prompt", "prompt-status", "elsewhere"]) {
+  for (const id of ["prompt-form", "guard-mode", "polish-prompt", "save-prompt", "reset-prompt", "prompt-status", "elsewhere"]) {
     elements.set(id, {
       value: "", hidden: true, disabled: true, textContent: "", dataset: {}, listeners: {},
       addEventListener(type, callback) { this.listeners[type] = callback; },
@@ -36,6 +36,10 @@ async function openPanel(initial = {}, provider = "gpt-gemini-polish") {
       elements.get("polish-prompt").value = value;
       await elements.get("polish-prompt").listeners.input();
     },
+    async mode(value) {
+      elements.get("guard-mode").value = value;
+      await elements.get("guard-mode").listeners.change();
+    },
     submit: () => elements.get("prompt-form").listeners.submit({ preventDefault() {} }),
     reset: () => elements.get("reset-prompt").listeners.click(),
   };
@@ -43,7 +47,8 @@ async function openPanel(initial = {}, provider = "gpt-gemini-polish") {
 
 test("panel prefills the exact runtime default without saving on open", async () => {
   const panel = await openPanel();
-  assert.equal(panel.el("polish-prompt").value, DEFAULT_POLISH_PROMPT);
+  assert.equal(panel.el("guard-mode").value, "numbers");
+  assert.equal(panel.el("polish-prompt").value, DEFAULT_POLISH_PROMPT_NUMBERS);
   assert.equal(panel.el("save-prompt").disabled, true);
   assert.equal(panel.el("prompt-form").hidden, false);
   assert.equal(panel.writes.length, 0);
@@ -55,7 +60,8 @@ test("the provider menu opens the same editor as a dedicated Magpie page", async
   assert.equal(page.el("polish-prompt").value, "保存的全文。");
   await page.type("修改后的全文。");
   await page.submit();
-  assert.equal(page.stored().polishPrompt, "修改后的全文。");
+  assert.equal(page.stored().polishPrompts.numbers, "修改后的全文。");
+  assert.equal(page.stored().polishPrompt, undefined);
 });
 
 test("panel persists a whole multiline replacement while preserving current route settings", async () => {
@@ -64,7 +70,8 @@ test("panel persists a whole multiline replacement while preserving current rout
   const prompt = "新提示词。\n\n保留缩进与空行。  \n";
   await panel.type(prompt);
   await panel.submit();
-  assert.equal(panel.stored().polishPrompt, prompt);
+  assert.equal(panel.stored().polishPrompts.numbers, prompt);
+  assert.equal(panel.stored().polishPrompt, undefined);
   assert.equal(panel.stored().answerTarget, "group/new");
   assert.equal(panel.stored().polishEffort, "provider");
   assert.deepEqual(panel.stored().customOption, { enabled: true });
@@ -76,10 +83,11 @@ test("panel persists a whole multiline replacement while preserving current rout
 test("restore default edits the draft and only persists when Save is pressed", async () => {
   const panel = await openPanel({ polishPrompt: "定制提示词。", editorTarget: "group/editor" });
   await panel.reset();
-  assert.equal(panel.el("polish-prompt").value, DEFAULT_POLISH_PROMPT);
+  assert.equal(panel.el("polish-prompt").value, DEFAULT_POLISH_PROMPT_NUMBERS);
   assert.equal(panel.stored().polishPrompt, "定制提示词。");
   await panel.submit();
-  assert.equal(panel.stored().polishPrompt, DEFAULT_POLISH_PROMPT);
+  assert.equal(panel.stored().polishPrompts.numbers, DEFAULT_POLISH_PROMPT_NUMBERS);
+  assert.equal(panel.stored().polishPrompt, undefined);
   assert.equal(panel.stored().editorTarget, "group/editor");
 });
 
@@ -92,6 +100,24 @@ test("failed save preserves the draft and offers retry without claiming success"
   assert.equal(panel.el("save-prompt").disabled, false);
   assert.match(panel.el("prompt-status").textContent, /^保存失败/);
   assert.equal(panel.stored().polishPrompt, undefined);
+});
+
+test("each guard mode shows and saves its own prompt", async () => {
+  const panel = await openPanel({
+    guardMode: "off",
+    polishPrompts: { full: "完整自定义。", off: "自由自定义。" },
+  });
+  assert.equal(panel.el("guard-mode").value, "off");
+  assert.equal(panel.el("polish-prompt").value, "自由自定义。");
+  await panel.mode("full");
+  assert.equal(panel.el("polish-prompt").value, "完整自定义。");
+  await panel.mode("numbers");
+  assert.equal(panel.el("polish-prompt").value, DEFAULT_POLISH_PROMPT_NUMBERS);
+  await panel.type("数字自定义。");
+  await panel.submit();
+  assert.equal(panel.stored().polishPrompts.full, "完整自定义。");
+  assert.equal(panel.stored().polishPrompts.numbers, "数字自定义。");
+  assert.equal(panel.stored().polishPrompts.off, "自由自定义。");
 });
 
 test("empty drafts and prompts edited in another window do not overwrite saved text", async () => {

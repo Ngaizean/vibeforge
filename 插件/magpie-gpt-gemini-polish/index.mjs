@@ -1,9 +1,9 @@
-import { createPolishFetch, PROVIDER, DEFAULTS } from "./transport.mjs";
+import { createPolishFetch, normalizeGateway, PROVIDER, DEFAULTS } from "./transport.mjs";
 
 const models = {
   "answer-polish": {
     name: "Answer Polish",
-    context: 272000,
+    context: 872000,
     reasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
   },
 };
@@ -53,7 +53,7 @@ export default async (_input, pluginOptions = {}) => ({
       const settings = { ...provider?.options, ...pluginOptions };
       return {
         apiKey: "magpie-local",
-        baseURL: `${settings.gateway ?? DEFAULTS.gateway}/v1`,
+        baseURL: `${normalizeGateway(settings.gateway ?? DEFAULTS.gateway)}/v1`,
         fetch: createPolishFetch(settings),
       };
     },
