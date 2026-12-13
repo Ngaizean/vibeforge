@@ -35,7 +35,7 @@ import path from "node:path";
 
 const DIR = path.join(os.tmpdir(), "human-browse");
 const LOCK = path.join(DIR, "turn.lock");
-const STATE_FILE = path.join(DIR, "state.json");
+const STATE_FILE = path.join(DIR, "state.json"); // 只放全局状态（通道是否卡住）
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rnd = (a, b) => a + Math.random() * (b - a);
@@ -48,10 +48,16 @@ function loadState() {
     return { global: {} };
   }
 }
+// 先写临时文件再改名：别人任何时候读到的都是完整的一份，不会读到写了一半的
+function writeJsonAtomic(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + "." + process.pid + "." + Math.random().toString(36).slice(2, 8) + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(value));
+  fs.renameSync(tmp, file);
+}
 function saveState(s) {
   try {
-    fs.mkdirSync(DIR, { recursive: true });
-    fs.writeFileSync(STATE_FILE, JSON.stringify(s));
+    writeJsonAtomic(STATE_FILE, s);
   } catch {
     /* 状态写不进去不影响浏览 */
   }
@@ -94,7 +100,25 @@ const DEFAULT_BUDGET = {
 export function human(browser, tab, opts = {}) {
   const site = opts.site || "未知平台";
   const budget = Object.assign({}, DEFAULT_BUDGET, opts.budget || {});
-  const counters = { clicks: 0, navs: 0, scrolls: 0, wheelBursts: 0, keyScrolls: 0, jsScrolls: 0, wheelHangs: 0, degradedClicks: 0, started: Date.now() };
+  // 计数按平台记在各自的状态文件里：每次调用都是全新环境，不落盘的话每次都从 0 开始，数量上限就不起作用；
+  // 每个平台一个文件，是为了几个逛手同时跑时不会互相覆盖（共用一个文件时，后写的会把先写的冲掉）
+  const NEW_COUNTERS = () => ({ clicks: 0, navs: 0, scrolls: 0, wheelBursts: 0, keyScrolls: 0, jsScrolls: 0, wheelHangs: 0, degradedClicks: 0, started: Date.now() });
+  const SITE_FILE = path.join(DIR, "site-" + encodeURIComponent(site) + ".json");
+  let savedCounters = null;
+  try {
+    savedCounters = JSON.parse(fs.readFileSync(SITE_FILE, "utf8"));
+  } catch {
+    savedCounters = null;
+  }
+  const counters = savedCounters && typeof savedCounters.started === "number" && Date.now() - savedCounters.started < 6 * 3600 * 1000 ? Object.assign(NEW_COUNTERS(), savedCounters) : NEW_COUNTERS();
+  function saveCounters() {
+    try {
+      writeJsonAtomic(SITE_FILE, counters);
+    } catch {
+      /* ignore */
+    }
+  }
+  let tabStuckUntil = 0; // 这个标签页暂时收不到真实按键的时刻（只影响它自己）
 
   // 读页面一律限时（实测偶发单条读页面命令挂 32 秒）：超时先等一等再试一次，仍不行就当这次没读到
   const evRaw = (fn, arg) => tab.playwright.evaluate(fn, arg);
@@ -369,11 +393,12 @@ export function human(browser, tab, opts = {}) {
   async function scrollBy(px, { allowJs = true } = {}) {
     checkBudget("scroll");
     await checkBlocked();
-    const step = ri(110, 200);
     let remaining = px;
     const parts = [];
     let dull = 0; // 连续几段几乎没动（到底了，或内容还在加载）
     while (Math.abs(remaining) > 8) {
+      // 读的时候一小段一小段滚（110~200 像素）；只是路过一大段不看的（比如京东商品页有一万多像素长）就一次拨多一点
+      const step = Math.abs(remaining) > 2500 ? ri(520, 860) : ri(110, 200);
       const part = Math.abs(remaining) > step ? step * Math.sign(remaining) : remaining;
       remaining -= part;
       let r;
@@ -385,6 +410,7 @@ export function human(browser, tab, opts = {}) {
       // 页面没在渲染、或真实输入送不到：改用脚本滚动（记进 h.status() 的 scriptScrolls）
       if (!r.ok && allowJs && r.why !== "channel-stuck") r = await jsScroll(part);
       parts.push(r);
+      saveCounters();
       if (!r.ok) break;
       // 几乎没动：多半已经到底或者下面的内容还没加载出来，等一等再试，连续三次就停
       if (Math.abs(r.moved) < Math.abs(part) * 0.4) {
@@ -458,6 +484,7 @@ export function human(browser, tab, opts = {}) {
     async nav(url) {
       checkBudget("nav");
       counters.navs += 1;
+      saveCounters();
       await tab.goto(url);
       await waitReady(tab);
       await api.arrive();
@@ -531,14 +558,14 @@ export function human(browser, tab, opts = {}) {
     },
 
     // 真实点击：鼠标先自然地移过去，停一下，再点；确认页面真的收到了
-    async click(x, y, { verify = true, hrefHint = "" } = {}) {
+    async clickRaw(x, y, { verify = true, hrefHint = "" } = {}) {
       checkBudget("click");
       await checkBlocked();
+      // 通道卡住期间不发点击（迟到的点击可能落在不该点的地方）。先在回合之外等，最多 20 秒，不占着别人的回合
+      const tw = Date.now();
+      while (channelStuck() && Date.now() - tw < 20000) await sleep(ri(3000, 6000));
       return withTurn(async () => {
-        // 通道卡住期间不发点击（迟到的点击可能落在不该点的地方）：最多等 45 秒
-        const t0 = Date.now();
-        while (channelStuck() && Date.now() - t0 < 45000) await sleep(ri(5000, 9000));
-        if (channelStuck()) {
+        if (channelStuck() || Date.now() < tabStuckUntil) {
           counters.degradedClicks += 1;
           return { delivered: false, why: "channel-stuck" };
         }
@@ -552,7 +579,8 @@ export function human(browser, tab, opts = {}) {
         await sleep(320);
         const ka = await probe("keydown");
         if (!(ka && ka.trusted && ka.age < 2500 && (!kb || ka.age < kb.age))) {
-          markStuck(2 * 60 * 1000, 0);
+          // 探针没送到：这个页面暂时收不到真实按键。只给这个标签页记 30 秒，不连累别的逛手
+          tabStuckUntil = Date.now() + 30000;
           counters.degradedClicks += 1;
           return { delivered: false, why: "channel-stuck" };
         }
@@ -587,6 +615,14 @@ export function human(browser, tab, opts = {}) {
         await waitReady(nt);
         return { delivered: true, newTab: nt, newTabId: nt.id };
       });
+    },
+
+    async click(x, y, opts) {
+      try {
+        return await api.clickRaw(x, y, opts);
+      } finally {
+        saveCounters();
+      }
     },
 
     async clickAt(sel, options = {}) {
@@ -641,6 +677,17 @@ export function human(browser, tab, opts = {}) {
             await sleep(ri(60, 140));
           }
         }
+        let left2 = await ev((s) => { const i = document.querySelector(s); return i ? i.value : ""; }, sel);
+        if (left2) {
+          // 键盘清空没生效（页面在后台时按键可能送不到）：直接把搜索框清空
+          try {
+            await tab.playwright.locator(sel).fill("");
+          } catch {
+            /* ignore */
+          }
+          left2 = await ev((s) => { const i = document.querySelector(s); return i ? i.value : ""; }, sel);
+        }
+        r.cleared = left2 === "";
         await sleep(ri(250, 600));
         try {
           await tab.playwright.locator(sel).type(text, { delay: ri(110, 240) });
@@ -659,7 +706,8 @@ export function human(browser, tab, opts = {}) {
       await waitReady(tab);
       await installProbe();
       await checkBlocked();
-      return { delivered: true };
+      saveCounters();
+      return r; // 带着 cleared（搜索框有没有清干净）一起返回
     },
 
     // 回到列表页（商品页在新标签页打开之后）
