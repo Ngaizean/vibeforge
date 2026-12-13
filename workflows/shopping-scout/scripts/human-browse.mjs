@@ -90,6 +90,13 @@ class BudgetError extends Error {
   }
 }
 
+class NotRenderingError extends Error {
+  constructor() {
+    super("[NOT-RENDERING] 页面没有在显示，重新打开浏览器面板后还是没开始渲染，真实的滚轮和键盘翻页用不了。停手：不要再翻页，把这个情况原样报给主会话，等主会话说继续再接着做。");
+    this.name = "NotRenderingError";
+  }
+}
+
 const DEFAULT_BUDGET = {
   maxNavigations: 45, // 打开页面次数（点开的也算）
   maxClicks: 90, // 真实点击次数
@@ -102,7 +109,7 @@ export function human(browser, tab, opts = {}) {
   const budget = Object.assign({}, DEFAULT_BUDGET, opts.budget || {});
   // 计数按平台记在各自的状态文件里：每次调用都是全新环境，不落盘的话每次都从 0 开始，数量上限就不起作用；
   // 每个平台一个文件，是为了几个逛手同时跑时不会互相覆盖（共用一个文件时，后写的会把先写的冲掉）
-  const NEW_COUNTERS = () => ({ clicks: 0, navs: 0, scrolls: 0, wheelBursts: 0, keyScrolls: 0, jsScrolls: 0, wheelHangs: 0, degradedClicks: 0, started: Date.now() });
+  const NEW_COUNTERS = () => ({ clicks: 0, navs: 0, scrolls: 0, wheelBursts: 0, keyScrolls: 0, jsScrolls: 0, wheelHangs: 0, degradedClicks: 0, renderWaits: 0, panelReopens: 0, started: Date.now() });
   const SITE_FILE = path.join(DIR, "site-" + encodeURIComponent(site) + ".json");
   let savedCounters = null;
   try {
@@ -119,6 +126,11 @@ export function human(browser, tab, opts = {}) {
     }
   }
   let tabStuckUntil = 0; // 这个标签页暂时收不到真实按键的时刻（只影响它自己）
+  // 页面没在显示（多半是浏览器面板被关掉了）时怎么办：
+  //   "reopen"（默认）重新打开面板，等页面开始渲染，接着用真实滚轮；重新打开后还是不渲染就停下回报；
+  //   "script" 等 3 秒还不渲染就退回脚本滚动，并在 status() 里记数。
+  const scrollFallback = opts.fallbackScroll === "script" ? "script" : "reopen";
+  let renderCheckedAt = 0; // 上一次确认「页面没在渲染」的时刻：一分钟内不再反复等
 
   // 读页面一律限时（实测偶发单条读页面命令挂 32 秒）：超时先等一等再试一次，仍不行就当这次没读到
   const evRaw = (fn, arg) => tab.playwright.evaluate(fn, arg);
@@ -295,6 +307,41 @@ export function human(browser, tab, opts = {}) {
     return value;
   }
 
+  // 浏览器面板显示着没有：true / false；这个内置浏览器没有「可见性」能力时是 null
+  async function paneVisible() {
+    try {
+      const cap = browser.capabilities && (await browser.capabilities.get("visibility"));
+      return cap && typeof cap.get === "function" ? !!(await cap.get()) : null;
+    } catch {
+      return null;
+    }
+  }
+  // 重新打开浏览器面板。面板被关掉时页面不渲染，真实的滚轮和键盘翻页都用不了；重新打开后页面就开始出帧
+  async function reopenPanel() {
+    counters.panelReopens += 1;
+    try {
+      const cap = browser.capabilities && (await browser.capabilities.get("visibility"));
+      if (!cap || typeof cap.set !== "function") return false;
+      await cap.set(true);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // 等页面开始渲染：取一个回合、把自己的标签页放在前台，等到有渲染帧为止（刚切到前台的页面要一点时间才开始出帧）
+  async function waitForRender(maxMs) {
+    return withTurn(async () => {
+      const t0 = Date.now();
+      for (;;) {
+        awakeCache.at = 0; // 不用缓存，每次都现测
+        if (await awake()) return true;
+        if (Date.now() - t0 > maxMs) return false;
+        await sleep(500);
+      }
+    });
+  }
+
   const channelStuck = () => (loadState().global.channelStuckUntil || 0) > Date.now();
   const markStuck = (channelMs, wheelMs) => {
     const st = loadState();
@@ -310,6 +357,7 @@ export function human(browser, tab, opts = {}) {
     if ((st.global.channelStuckUntil || 0) > Date.now()) return { ok: false, why: "channel-stuck" };
     if ((st.global.wheelStuckUntil || 0) > Date.now()) return { ok: false, why: "wheel-known-stuck" };
     if (!(await awake())) return { ok: false, why: "page-not-rendering" };
+    await installProbe(); // 没调过 arrive() 时页面里还没有探针：先装上，不然滚轮发出去了也没法确认，会被误判成没送到
     await settle();
     const y0 = await scrollY();
     let done = false;
@@ -345,6 +393,7 @@ export function human(browser, tab, opts = {}) {
   async function keyScroll(px) {
     if (channelStuck()) return { ok: false, why: "channel-stuck" };
     if (!(await awake())) return { ok: false, why: "page-not-rendering" };
+    await installProbe();
     const y0 = await scrollY();
     const vh = await ev(() => window.innerHeight);
     const down = px > 0;
@@ -407,6 +456,23 @@ export function human(browser, tab, opts = {}) {
         if (!r.ok && r.why === "wheel-hung") r = { ok: false, why: "channel-stuck" };
         else if (!r.ok && r.why === "wheel-known-stuck") r = await keyScroll(part);
       });
+      // 页面没在渲染：一分钟里只处理一次（刚切到前台的页面要一点时间才出帧，先稍等）
+      if (!r.ok && r.why === "page-not-rendering" && Date.now() - renderCheckedAt > 60000) {
+        counters.renderWaits += 1;
+        renderCheckedAt = Date.now();
+        if (scrollFallback === "reopen") {
+          // 多半是浏览器面板被关掉了：重新打开，等页面开始出帧，接着用真实滚轮
+          if (!(await waitForRender(1500))) {
+            await reopenPanel();
+            if (await waitForRender(15000)) r = await withTurn(async () => wheelBurst(part));
+          }
+        } else if (await waitForRender(3000)) r = await withTurn(async () => wheelBurst(part));
+      }
+      // 默认（reopen）：重新打开面板后还是不渲染就停下，不用脚本滚动
+      if (!r.ok && r.why === "page-not-rendering" && scrollFallback === "reopen") {
+        saveCounters();
+        throw new NotRenderingError();
+      }
       // 页面没在渲染、或真实输入送不到：改用脚本滚动（记进 h.status() 的 scriptScrolls）
       if (!r.ok && allowJs && r.why !== "channel-stuck") r = await jsScroll(part);
       parts.push(r);
@@ -569,6 +635,8 @@ export function human(browser, tab, opts = {}) {
           counters.degradedClicks += 1;
           return { delivered: false, why: "channel-stuck" };
         }
+        // 没调过 arrive() 时页面里还没有探针：先装上
+        await installProbe();
         // 探一下通道：按一下 Shift（无害），页面要收到真实的按键才继续
         const kb = await probe("keydown");
         try {
@@ -727,6 +795,27 @@ export function human(browser, tab, opts = {}) {
       }
     },
 
+    // 页面现在在不在渲染（也就是浏览器面板有没有显示）。派逛手之前，主会话先用它确认面板是显示着的
+    async rendering() {
+      awakeCache.at = 0;
+      return withTurn(async () => {
+        const frames = await ev(() => new Promise((res) => {
+          let n = 0;
+          const t0 = performance.now();
+          const tick = () => { n++; if (performance.now() - t0 < 800) requestAnimationFrame(tick); else res(n); };
+          requestAnimationFrame(tick);
+          setTimeout(() => res(n), 1500);
+        }));
+        return { ok: frames > 0, frames, visibility: await ev(() => document.visibilityState), pane: await paneVisible() };
+      });
+    },
+
+    // 重新打开浏览器面板，并回报页面现在在不在渲染
+    async showPanel() {
+      await reopenPanel();
+      return api.rendering();
+    },
+
     // 给档案用的状态
     status() {
       const mins = Math.round((Date.now() - counters.started) / 60000);
@@ -740,6 +829,8 @@ export function human(browser, tab, opts = {}) {
         keyScrolls: counters.keyScrolls,
         scriptScrolls: counters.jsScrolls,
         wheelHangs: counters.wheelHangs,
+        renderWaits: counters.renderWaits,
+        panelReopens: counters.panelReopens,
         clicksNotDelivered: counters.degradedClicks,
         realInput: counters.jsScrolls === 0 && counters.degradedClicks === 0 ? "全部是真实输入" : "部分退回了脚本操作（见各项计数）",
       };

@@ -5,14 +5,17 @@
 //
 // 用法（在终端里；每个场景一个独立进程，模拟「每次调用都是全新环境」）：
 //   cd ~/.agents/skills/shopping-scout/scripts
-//   for s in A B C D E F G H I J; do
+//   for s in A B C D E F G H I J K L M N O P Q R; do
 //     T=$(mktemp -d); HB_MOD=$PWD/human-browse.mjs TMPDIR=$T node human-browse.selftest.mjs $s || echo "场景 $s 没过"
 //   done
 // （A、B 要共用同一个 TMPDIR 才能验证计数跨进程保留：B 读的是 A 落盘的结果，跑的时候把 A、B 放在同一个 T 下。）
+// 注意：默认每个场景各用一个新目录，所以按上面这样跑时 B 会报「计数接着上次」没过——A、B 要放在同一个目录里跑才对。
 //
 // 场景：A 点击并落盘 ｜ B 新环境里计数接着上次 ｜ C 按文字/选择器/链接点击与新标签页 ｜ D 验证页停手
 //       ｜ E 探针没送到时不发点击 ｜ F/G 搜索清空（键盘清不掉时用 fill 兜底 / 能清掉就不动用）｜ H 页面不渲染时退回脚本滚动
-//       ｜ I 通道卡住时先在回合外等 ｜ J 两个平台交错动作，计数互不覆盖
+//       ｜ I 通道卡住时先在回合外等 ｜ J 两个平台交错动作，计数互不覆盖 ｜ K/L 不先 arrive 就翻页、就点击
+//       ｜ M rendering() 判断页面在不在渲染 ｜ N 重新打开面板后页面还是不渲染时停下 ｜ O 面板显示时照常翻页
+//       ｜ P 面板被关掉时自动重新打开并用真实滚轮 ｜ Q 打不开面板时停下不用脚本滚动 ｜ R showPanel()
 // 测试里的状态目录用的是 TMPDIR 环境变量指向的位置，不会碰真实的状态文件。
 
 import vm from "node:vm";
@@ -42,7 +45,9 @@ function makeWorld(o = {}) {
     querySelector: (s) => (els[s] ? els[s][0] : null), querySelectorAll: (s) => els[s] || (s.startsWith("a,button") ? [link] : []),
   };
   const window = { addEventListener: (t, fn) => listeners.push({ t, fn }), scrollY: 0, innerHeight: 800, innerWidth: 1200, scrollBy: ({ top }) => { window.scrollY += top; } };
-  const ctx = { window, document, performance: { now: () => Date.now() - start }, requestAnimationFrame: (cb) => setTimeout(cb, 16), setTimeout, getComputedStyle: () => ({ visibility: "visible", display: "block", pointerEvents: "auto" }) };
+  const world = { renders: o.visible !== false, pane: o.pane !== false };
+  Object.defineProperty(document, "visibilityState", { get: () => (world.renders ? "visible" : "hidden") });
+  const ctx = { window, document, performance: { now: () => Date.now() - start }, requestAnimationFrame: (cb) => (world.renders ? setTimeout(cb, 16) : 0), setTimeout, getComputedStyle: () => ({ visibility: "visible", display: "block", pointerEvents: "auto" }) };
   const run = (t) => async (fn, arg) => { const f = vm.runInNewContext("(" + fn.toString() + ")", ctx); return await f(arg); };
   const tab = {
     id: "T1", url: async () => st.url, goto: async (u) => { st.url = u; }, close: async () => {},
@@ -54,7 +59,7 @@ function makeWorld(o = {}) {
       },
       move: async () => { st.moves += 1; fire("mousemove", { isTrusted: true }); },
       click: async ({ x, y }) => { fire("mousedown", { isTrusted: true }); st.clicks.push([x, y]); if (o.opensNewTab) st.newTab = true; },
-      scroll: async () => { fire("wheel", { isTrusted: true, deltaY: 0 }); },
+      scroll: async ({ scrollY: sy }) => { fire("wheel", { isTrusted: true, deltaY: (sy || 0) * 2 }); window.scrollY += Math.abs(sy || 0) * 1.57; },
     },
     playwright: { evaluate: run(), locator: () => ({ fill: async (v) => { input.value = v; st.searchValue = v; st.fillCalls += 1; }, type: async (t) => { input.value += t; st.searchValue += t; } }) },
   };
@@ -63,6 +68,10 @@ function makeWorld(o = {}) {
     tabs: { list: async () => [{ id: "T1", active: true }].concat(st.newTab ? [{ id: "T2", active: false }] : []), get: async (id) => (id === "T2" ? tab2 : tab) },
     user: { openTabs: async () => [], claimTab: async () => {} },
   };
+  st.finalY = () => Math.round(window.scrollY);
+  // 假的「可见性」能力：set(true) 相当于重新打开面板，页面随后开始渲染
+  if (o.pane !== false) browser.capabilities = { get: async () => ({ get: async () => world.pane, set: async (v) => { world.pane = v; if (v && !o.paneStuck) world.renders = true; } }) };
+  st.world = world;
   return { browser, tab, st };
 }
 
@@ -134,11 +143,11 @@ if (scenario === "F" || scenario === "G") {
 }
 if (scenario === "H") {
   const x = makeWorld({ visible: false });
-  const h = human(x.browser, x.tab, { site: SITE });
+  const h = human(x.browser, x.tab, { site: SITE, fallbackScroll: "script" });
   await h.arrive();
   const parts = await h.read(1);
   const s = h.status();
-  check("页面不渲染时全部退回脚本滚动，且每段都成功", parts.length >= 3 && parts.every((p) => p.ok && p.how === "script"), parts.map((p) => p.how + ":" + p.moved));
+  check("明确指定 script：页面不渲染时全部退回脚本滚动，且每段都成功", parts.length >= 3 && parts.every((p) => p.ok && p.how === "script"), parts.map((p) => p.how + ":" + p.moved));
   check("status：scriptScrolls = scrollParts，滚轮段数为 0", s.scriptScrolls === s.scrollParts && s.wheelBursts === 0 && s.scrollParts >= 3, s);
   check("翻页计数落盘", saved(SITE).scrolls === s.scrollParts, { 落盘: saved(SITE).scrolls, 本次: s.scrollParts });
 }
@@ -155,6 +164,66 @@ if (scenario === "J") {
   check("两个平台的计数各记各的，互不覆盖", sa.clicks === 2 && sa.scrollParts === 0 && sb.clicks === 0 && sb.scrollParts >= 3, { 甲: sa.clicks + " 次点击/" + sa.scrollParts + " 段翻页", 乙: sb.clicks + " 次点击/" + sb.scrollParts + " 段翻页" });
   const files = fs.readdirSync(path.join(os.tmpdir(), "human-browse"));
   check("没有残留的临时文件", files.filter((f) => f.endsWith(".tmp")).length === 0, files);
+}
+if (scenario === "K" || scenario === "L") {
+  const x = makeWorld();
+  const h = human(x.browser, x.tab, { site: SITE });   // 故意不先调 arrive()
+  if (scenario === "K") {
+    const parts = await h.read(1);
+    const s = h.status();
+    const sum = parts.reduce((a, p) => a + (p.ok ? p.moved : 0), 0);
+    check("不先 arrive 也能用真实滚轮翻页", parts.length >= 3 && parts.every((p) => p.ok && p.how === "wheel"), parts.map((p) => p.how + ":" + p.moved));
+    check("没有多滚一遍脚本（脚本段数为 0）", s.scriptScrolls === 0 && s.wheelBursts === s.scrollParts, s);
+    check("页面实际滚动的距离 = 各段真实滚轮滚过的距离之和", Math.abs(x.st.finalY() - sum) <= 6, { 页面位置: x.st.finalY(), 各段之和: sum });
+  } else {
+    const r = await h.click(300, 400);
+    check("不先 arrive 也能真实点击并确认送达", r.delivered === true && x.st.clicks.length === 1, { r, sent: x.st.clicks.length });
+  }
+}
+if (scenario === "M" || scenario === "N" || scenario === "O") {
+  // N：面板能重新打开，但页面还是不渲染（比如窗口被别的东西挡住）；O：面板显示着
+  const x = makeWorld(scenario === "O" ? {} : { visible: false, paneStuck: scenario === "N" });
+  const h = human(x.browser, x.tab, { site: SITE });
+  if (scenario === "M") {
+    const a = await human(x.browser, x.tab, { site: SITE }).rendering();
+    const b = await human(makeWorld().browser, makeWorld().tab, { site: SITE }).rendering();
+    check("页面不显示时：rendering() 报告没在渲染", a.ok === false && a.frames === 0, a);
+    check("页面显示时：rendering() 报告在渲染", b.ok === true && b.frames >= 10, b);
+  } else if (scenario === "N") {
+    let err = null;
+    try { await h.read(1); } catch (e) { err = e; }
+    const s = h.status();
+    check("面板重新打开了但页面还是不渲染：停下来并抛出 [NOT-RENDERING]", err && err.name === "NotRenderingError" && /^\[NOT-RENDERING\]/.test(err.message), err ? err.message.slice(0, 40) : "没抛错");
+    check("停下之前没有用脚本滚动，面板试过重新打开 1 次", s.scriptScrolls === 0 && s.scrollParts === 0 && s.panelReopens === 1, s);
+  } else {
+    const parts = await h.read(1);
+    const s = h.status();
+    check("不许脚本滚动 + 页面显示：照常用真实滚轮", parts.length >= 3 && parts.every((p) => p.ok && p.how === "wheel") && s.scriptScrolls === 0, parts.map((p) => p.how + ":" + p.moved));
+  }
+}
+if (scenario === "P" || scenario === "Q" || scenario === "R") {
+  const x = makeWorld({ visible: false });     // 页面一开始不渲染（相当于面板被关掉了）
+  const h = human(x.browser, x.tab, { site: SITE });
+  if (scenario === "P") {
+    const before = await h.rendering();
+    const parts = await h.read(1);
+    const s = h.status();
+    check("一开始报告没在渲染", before.ok === false, before);
+    check("默认模式：重新打开面板后用真实滚轮翻页", parts.length >= 3 && parts.every((p) => p.ok && p.how === "wheel"), parts.map((p) => p.how + ":" + p.moved));
+    check("没有用脚本滚动，面板被重新打开过 1 次", s.scriptScrolls === 0 && s.panelReopens === 1, s);
+  } else if (scenario === "Q") {
+    const y = makeWorld({ visible: false, pane: false });   // 没有「可见性」能力，打不开面板
+    const h2 = human(y.browser, y.tab, { site: SITE });
+    let err = null;
+    try { await h2.read(1); } catch (e) { err = e; }
+    const s = h2.status();
+    check("打不开面板时：停下来并抛出 [NOT-RENDERING]，没有脚本滚动", err && err.name === "NotRenderingError" && s.scriptScrolls === 0, { err: err ? err.name : "没抛错", s });
+  } else {
+    const a = await h.rendering();
+    const b = await h.showPanel();
+    check("rendering() 带上面板状态", a.ok === false && a.pane === true, a);
+    check("showPanel()：重新打开面板后页面开始渲染", b.ok === true && b.frames >= 10 && b.pane === true, b);
+  }
 }
 const bad = out.filter((x) => !x).length;
 console.log(bad ? `场景 ${scenario}：${bad} 项没过` : `场景 ${scenario}：全过`);
