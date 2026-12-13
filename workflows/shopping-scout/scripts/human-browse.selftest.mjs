@@ -1,0 +1,161 @@
+// human-browse.selftest.mjs —— human-browse.mjs 的离线自测（不连浏览器）
+//
+// 改过 human-browse.mjs 之后一定先跑它，再上线。2026-12-13 的教训：一次热修没测点击这条路，
+// 把对象方法写成了裸函数名，线上一点就报错，还在跑的逛手因此点不动了。
+//
+// 用法（在终端里；每个场景一个独立进程，模拟「每次调用都是全新环境」）：
+//   cd ~/.agents/skills/shopping-scout/scripts
+//   for s in A B C D E F G H I J; do
+//     T=$(mktemp -d); HB_MOD=$PWD/human-browse.mjs TMPDIR=$T node human-browse.selftest.mjs $s || echo "场景 $s 没过"
+//   done
+// （A、B 要共用同一个 TMPDIR 才能验证计数跨进程保留：B 读的是 A 落盘的结果，跑的时候把 A、B 放在同一个 T 下。）
+//
+// 场景：A 点击并落盘 ｜ B 新环境里计数接着上次 ｜ C 按文字/选择器/链接点击与新标签页 ｜ D 验证页停手
+//       ｜ E 探针没送到时不发点击 ｜ F/G 搜索清空（键盘清不掉时用 fill 兜底 / 能清掉就不动用）｜ H 页面不渲染时退回脚本滚动
+//       ｜ I 通道卡住时先在回合外等 ｜ J 两个平台交错动作，计数互不覆盖
+// 测试里的状态目录用的是 TMPDIR 环境变量指向的位置，不会碰真实的状态文件。
+
+import vm from "node:vm";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const MOD = process.env.HB_MOD;
+if (!MOD) throw new Error("HB_MOD 没设");
+const scenario = process.argv[2];
+const SITE = "自测-" + scenario;
+const out = [];
+const check = (name, cond, detail) => { out.push(!!cond); console.log((cond ? "  ✓ " : "  ✗ ") + name + (detail !== undefined ? "  → " + JSON.stringify(detail) : "")); };
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function makeWorld(o = {}) {
+  const listeners = [], start = Date.now(), st = { clicks: [], moves: 0, keypresses: [], newTab: false, searchValue: "旧词", fillCalls: 0, url: "https://example.com/list" };
+  const fire = (type, e) => { for (const l of listeners) if (l.t === type) l.fn(e); };
+  const rect = (left, top, width, height) => ({ left, top, width, height, right: left + width, bottom: top + height });
+  const input = { value: "旧词", getBoundingClientRect: () => rect(10, 10, 200, 30) };
+  const link = { textContent: "第一个商品", href: "https://item.jd.com/1.html", childNodes: [{ nodeType: 3, textContent: "第一个商品" }], getBoundingClientRect: () => rect(100, 200, 80, 20) };
+  const els = { "#search": [input], 'a[href*="item.jd.com"]': [link] };
+  const document = {
+    title: "测试页", readyState: "complete", visibilityState: o.visible === false ? "hidden" : "visible",
+    body: { innerText: o.blockedText ? o.blockedText + " 普通内容" : "普通内容" },
+    querySelector: (s) => (els[s] ? els[s][0] : null), querySelectorAll: (s) => els[s] || (s.startsWith("a,button") ? [link] : []),
+  };
+  const window = { addEventListener: (t, fn) => listeners.push({ t, fn }), scrollY: 0, innerHeight: 800, innerWidth: 1200, scrollBy: ({ top }) => { window.scrollY += top; } };
+  const ctx = { window, document, performance: { now: () => Date.now() - start }, requestAnimationFrame: (cb) => setTimeout(cb, 16), setTimeout, getComputedStyle: () => ({ visibility: "visible", display: "block", pointerEvents: "auto" }) };
+  const run = (t) => async (fn, arg) => { const f = vm.runInNewContext("(" + fn.toString() + ")", ctx); return await f(arg); };
+  const tab = {
+    id: "T1", url: async () => st.url, goto: async (u) => { st.url = u; }, close: async () => {},
+    cua: {
+      keypress: async ({ keys }) => {
+        st.keypresses.push(keys);
+        if (o.keyDelivers !== false) fire("keydown", { isTrusted: true });
+        if (keys[0] === "Backspace" && o.clearByKey !== false) { input.value = ""; st.searchValue = ""; }
+      },
+      move: async () => { st.moves += 1; fire("mousemove", { isTrusted: true }); },
+      click: async ({ x, y }) => { fire("mousedown", { isTrusted: true }); st.clicks.push([x, y]); if (o.opensNewTab) st.newTab = true; },
+      scroll: async () => { fire("wheel", { isTrusted: true, deltaY: 0 }); },
+    },
+    playwright: { evaluate: run(), locator: () => ({ fill: async (v) => { input.value = v; st.searchValue = v; st.fillCalls += 1; }, type: async (t) => { input.value += t; st.searchValue += t; } }) },
+  };
+  const tab2 = { id: "T2", url: async () => "https://item.jd.com/1.html", playwright: { evaluate: run() } };
+  const browser = {
+    tabs: { list: async () => [{ id: "T1", active: true }].concat(st.newTab ? [{ id: "T2", active: false }] : []), get: async (id) => (id === "T2" ? tab2 : tab) },
+    user: { openTabs: async () => [], claimTab: async () => {} },
+  };
+  return { browser, tab, st };
+}
+
+const { human } = await import(pathToFileURL(MOD).href);
+const stateFile = () => path.join(os.tmpdir(), "human-browse", "state.json");
+const saved = (site) => { try { return JSON.parse(fs.readFileSync(path.join(os.tmpdir(), "human-browse", "site-" + encodeURIComponent(site) + ".json"), "utf8")); } catch { return {}; } };
+const w = makeWorld(JSON.parse(process.env.HB_WORLD || "{}"));
+
+if (scenario === "A" || scenario === "I") {
+  if (scenario === "I") { fs.mkdirSync(path.dirname(stateFile()), { recursive: true }); fs.writeFileSync(stateFile(), JSON.stringify({ global: { channelStuckUntil: Date.now() + 2500 } })); }
+  const h = human(w.browser, w.tab, { site: SITE });
+  await h.arrive();
+  const t0 = Date.now();
+  const r = await h.click(300, 400);
+  const waited = Date.now() - t0;
+  check("点击成功送达", r.delivered === true, r);
+  check("真实点击恰好发出 1 次", w.st.clicks.length === 1, w.st.clicks);
+  check("点击坐标落在目标 2 像素内", w.st.clicks[0] && Math.abs(w.st.clicks[0][0] - 300) <= 2 && Math.abs(w.st.clicks[0][1] - 400) <= 2);
+  check("点之前鼠标先移动过", w.st.moves >= 2, w.st.moves);
+  check("status 里点击数 = 1", h.status().clicks === 1, h.status());
+  check("计数落盘（本平台的状态文件里 clicks = 1）", saved(SITE).clicks === 1, saved(SITE));
+  if (scenario === "I") check("通道卡住时先在回合外等到恢复（≥3 秒）再点", waited >= 3000, waited + "ms");
+}
+if (scenario === "B") {
+  const h = human(w.browser, w.tab, { site: "自测-A" }); // 新进程 = 全新环境
+  const s = h.status();
+  check("新环境里计数接着上次的（clicks = 1）", s.clicks === 1, s);
+  check("已逛时长是累计的（≥0 分钟）", typeof s.minutes === "number" && s.minutes >= 0, s.minutes);
+}
+if (scenario === "C") {
+  const h = human(w.browser, w.tab, { site: SITE });
+  await h.arrive();
+  const r1 = await h.clickText("第一个商品");
+  check("按文字点击送达并认出新标签页", r1.delivered === true && r1.newTabId === "T2", { delivered: r1.delivered, newTabId: r1.newTabId, target: r1.target });
+  check("打开页面数记了 1 次", h.status().navigations === 1, h.status().navigations);
+  const r2 = await h.clickSel("#search", { hrefHint: "\u0000" });
+  check("按选择器点击送达", r2.delivered === true, r2);
+  const r3 = await h.clickHref("item.jd.com");
+  check("按链接点击送达", r3.delivered === true, { delivered: r3.delivered, why: r3.why });
+  check("三次点击、status 里 clicks = 3", w.st.clicks.length === 3 && h.status().clicks === 3, { sent: w.st.clicks.length, status: h.status().clicks });
+}
+if (scenario === "D") {
+  const h = human(makeWorld({ blockedText: "访问异常提示" }).browser, makeWorld({ blockedText: "访问异常提示" }).tab, { site: SITE });
+  let err = null;
+  try { await h.click(300, 400); } catch (e) { err = e; }
+  check("验证页上点击会停下并抛 [BLOCKED]", err && err.name === "BlockedError" && /\[BLOCKED\]/.test(err.message), err ? err.message : "没抛错");
+}
+if (scenario === "E") {
+  const x = makeWorld({ keyDelivers: false });
+  const h = human(x.browser, x.tab, { site: SITE });
+  await h.arrive();
+  const r1 = await h.click(300, 400);
+  check("探针没送到：不发点击，返回 channel-stuck", r1.delivered === false && r1.why === "channel-stuck" && x.st.clicks.length === 0, { r1, sent: x.st.clicks.length });
+  const n = x.st.keypresses.length;
+  const r2 = await h.click(300, 400);
+  check("30 秒内再点：直接返回，不再发按键", r2.delivered === false && r2.why === "channel-stuck" && x.st.keypresses.length === n && x.st.clicks.length === 0, { r2, keypresses: x.st.keypresses.length });
+  check("status 的 clicksNotDelivered = 2", h.status().clicksNotDelivered === 2, h.status().clicksNotDelivered);
+}
+if (scenario === "F" || scenario === "G") {
+  const x = makeWorld({ clearByKey: scenario === "G" });
+  const h = human(x.browser, x.tab, { site: SITE });
+  await h.arrive();
+  const r = await h.search("#search", "新词");
+  check("搜索完成", r.delivered === true && r.cleared === true, r);
+  check("搜索框最后是「新词」", x.st.searchValue === "新词", x.st.searchValue);
+  check("按过回车", x.st.keypresses.some((k) => k[0] === "Enter"), x.st.keypresses);
+  if (scenario === "F") check("键盘清不掉时用 fill 清空兜底", x.st.fillCalls === 1, x.st.fillCalls);
+  if (scenario === "G") check("键盘能清掉时不动用 fill", x.st.fillCalls === 0, x.st.fillCalls);
+}
+if (scenario === "H") {
+  const x = makeWorld({ visible: false });
+  const h = human(x.browser, x.tab, { site: SITE });
+  await h.arrive();
+  const parts = await h.read(1);
+  const s = h.status();
+  check("页面不渲染时全部退回脚本滚动，且每段都成功", parts.length >= 3 && parts.every((p) => p.ok && p.how === "script"), parts.map((p) => p.how + ":" + p.moved));
+  check("status：scriptScrolls = scrollParts，滚轮段数为 0", s.scriptScrolls === s.scrollParts && s.wheelBursts === 0 && s.scrollParts >= 3, s);
+  check("翻页计数落盘", saved(SITE).scrolls === s.scrollParts, { 落盘: saved(SITE).scrolls, 本次: s.scrollParts });
+}
+if (scenario === "J") {
+  const a = makeWorld(), b = makeWorld({ visible: false });
+  const ha = human(a.browser, a.tab, { site: SITE + "-甲" });
+  const hb = human(b.browser, b.tab, { site: SITE + "-乙" });
+  await ha.arrive(); await hb.arrive();
+  await ha.click(300, 400);
+  await hb.read(1);
+  await ha.click(300, 400);
+  const sa = human(a.browser, a.tab, { site: SITE + "-甲" }).status(); // 重新取，等于下一次全新调用
+  const sb = human(b.browser, b.tab, { site: SITE + "-乙" }).status();
+  check("两个平台的计数各记各的，互不覆盖", sa.clicks === 2 && sa.scrollParts === 0 && sb.clicks === 0 && sb.scrollParts >= 3, { 甲: sa.clicks + " 次点击/" + sa.scrollParts + " 段翻页", 乙: sb.clicks + " 次点击/" + sb.scrollParts + " 段翻页" });
+  const files = fs.readdirSync(path.join(os.tmpdir(), "human-browse"));
+  check("没有残留的临时文件", files.filter((f) => f.endsWith(".tmp")).length === 0, files);
+}
+const bad = out.filter((x) => !x).length;
+console.log(bad ? `场景 ${scenario}：${bad} 项没过` : `场景 ${scenario}：全过`);
+process.exit(bad ? 1 : 0);
