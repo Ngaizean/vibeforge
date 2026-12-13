@@ -104,21 +104,104 @@ const DEFAULT_BUDGET = {
   maxMinutes: 28, // 这个平台总共逛多久
 };
 
+// 取一个「操作回合」：本机文件锁。凡是会换前台的动作（切标签页、开新标签页、关标签页）和发真实输入，都要先拿到它；用完释放。
+// 几位逛手并行时是轮流动作：别人正在滚轮翻页时，谁都不能把前台换掉，否则那一页会卡住
+async function withLock(fn) {
+  const t0 = Date.now();
+  for (;;) {
+    try {
+      fs.mkdirSync(DIR, { recursive: true });
+      fs.mkdirSync(LOCK);
+      break;
+    } catch {
+      try {
+        const st = fs.statSync(LOCK);
+        if (Date.now() - st.mtimeMs > 90000) {
+          fs.rmdirSync(LOCK);
+          continue;
+        }
+      } catch {
+        /* 锁刚好被释放，重试 */
+      }
+      if (Date.now() - t0 > 120000) throw new Error("[LOCK] 等了两分钟也没轮到操作回合");
+      await sleep(ri(250, 700));
+    }
+  }
+  const touch = () => {
+    try {
+      const now = new Date();
+      fs.utimesSync(LOCK, now, now);
+    } catch {
+      /* ignore */
+    }
+  };
+  touch();
+  const timer = setInterval(touch, 5000);
+  try {
+    return await fn();
+  } finally {
+    clearInterval(timer);
+    try {
+      fs.rmdirSync(LOCK);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+// 等页面可读：轮询 readyState
+async function waitReadyTab(t, maxMs = 20000) {
+  const t0 = Date.now();
+  for (;;) {
+    try {
+      const rs = await Promise.race([t.playwright.evaluate(() => document.readyState), sleep(3000).then(() => null)]);
+      if (rs === "interactive" || rs === "complete") return true;
+    } catch {
+      /* ignore */
+    }
+    if (Date.now() - t0 > maxMs) return false;
+    await sleep(700);
+  }
+}
+
+// 新开一个标签页并打开网址。拿着回合锁做：新标签页会成为前台，别人正在滚轮翻页时不能换前台
+export async function openTab(browser, url) {
+  return withLock(async () => {
+    const t = await browser.tabs.new();
+    try {
+      await t.goto(url);
+    } catch {
+      /* 页面正在跳转时可能报错，下面等它可读 */
+    }
+    await waitReadyTab(t);
+    return t;
+  });
+}
+
+// 取回自己的标签页（每次调用开头用）。tabs.get 会把这个标签页切到前台，所以也拿着回合锁做，免得打断别人正在进行的滚轮翻页
+export async function getTab(browser, id) {
+  return withLock(() => browser.tabs.get(id));
+}
+
 export function human(browser, tab, opts = {}) {
   const site = opts.site || "未知平台";
   const budget = Object.assign({}, DEFAULT_BUDGET, opts.budget || {});
   // 计数按平台记在各自的状态文件里：每次调用都是全新环境，不落盘的话每次都从 0 开始，数量上限就不起作用；
   // 每个平台一个文件，是为了几个逛手同时跑时不会互相覆盖（共用一个文件时，后写的会把先写的冲掉）
-  const NEW_COUNTERS = () => ({ clicks: 0, navs: 0, scrolls: 0, wheelBursts: 0, keyScrolls: 0, jsScrolls: 0, wheelHangs: 0, degradedClicks: 0, renderWaits: 0, panelReopens: 0, started: Date.now() });
-  const SITE_FILE = path.join(DIR, "site-" + encodeURIComponent(site) + ".json");
+  const NEW_COUNTERS = () => ({ clicks: 0, navs: 0, scrolls: 0, wheelBursts: 0, keyScrolls: 0, jsScrolls: 0, wheelHangs: 0, degradedClicks: 0, renderWaits: 0, panelReopens: 0, recoveries: 0, started: Date.now() });
+  // 计数按「平台 + 任务」记（task 可不填）。同一个平台同一天跑第二个任务时不能接着上一个任务数，否则一上来就超时
+  const SITE_FILE = path.join(DIR, "site-" + encodeURIComponent(site) + (opts.task ? "-" + encodeURIComponent(String(opts.task).trim().slice(0, 24)) : "") + ".json");
   let savedCounters = null;
   try {
     savedCounters = JSON.parse(fs.readFileSync(SITE_FILE, "utf8"));
   } catch {
     savedCounters = null;
   }
-  const counters = savedCounters && typeof savedCounters.started === "number" && Date.now() - savedCounters.started < 6 * 3600 * 1000 ? Object.assign(NEW_COUNTERS(), savedCounters) : NEW_COUNTERS();
+  // 上次的计数要同时满足：开始不到 6 小时，而且离上一次动作不到 60 分钟（隔了一个小时以上，就当成新任务从头数）
+  const fresh = !!savedCounters && typeof savedCounters.started === "number" && Date.now() - savedCounters.started < 6 * 3600 * 1000 && Date.now() - (typeof savedCounters.lastSeen === "number" ? savedCounters.lastSeen : savedCounters.started) < 60 * 60 * 1000;
+  const counters = fresh ? Object.assign(NEW_COUNTERS(), savedCounters) : NEW_COUNTERS();
   function saveCounters() {
+    counters.lastSeen = Date.now();
     try {
       writeJsonAtomic(SITE_FILE, counters);
     } catch {
@@ -197,55 +280,15 @@ export function human(browser, tab, opts = {}) {
     if (kind === "scroll" && counters.scrolls >= budget.maxScrolls) throw new BudgetError("翻页次数用完（" + counters.scrolls + " 次）");
   }
 
-  // 取一个「操作回合」：本机文件锁，谁拿到锁谁把自己的标签页切到前台；用完释放
+  // 取一个回合，并把自己的标签页切到前台
   async function withTurn(fn) {
-    const t0 = Date.now();
-    for (;;) {
-      try {
-        fs.mkdirSync(DIR, { recursive: true });
-        fs.mkdirSync(LOCK);
-        break;
-      } catch {
-        try {
-          const st = fs.statSync(LOCK);
-          if (Date.now() - st.mtimeMs > 90000) {
-            fs.rmdirSync(LOCK);
-            continue;
-          }
-        } catch {
-          /* 锁刚好被释放，重试 */
-        }
-        if (Date.now() - t0 > 120000) throw new Error("[LOCK] 等了两分钟也没轮到操作回合");
-        await sleep(ri(250, 700));
-      }
-    }
-    const touch = () => {
-      try {
-        const now = new Date();
-        fs.utimesSync(LOCK, now, now);
-      } catch {
-        /* ignore */
-      }
-    };
-    try {
+    return withLock(async () => {
       const list = await browser.tabs.list();
       const me = list.find((t) => t.id === tab.id);
       if (!me) throw new Error("[TAB] 标签页不见了，按规程重新 tabs.list() 并找回自己的页");
       if (!me.active) await browser.tabs.get(tab.id);
-      touch();
-      const timer = setInterval(touch, 5000);
-      try {
-        return await fn();
-      } finally {
-        clearInterval(timer);
-      }
-    } finally {
-      try {
-        fs.rmdirSync(LOCK);
-      } catch {
-        /* ignore */
-      }
-    }
+      return fn();
+    });
   }
 
   // 真实输入通道通不通：按一下 Shift（无害），看页面有没有收到真实的按键
@@ -343,6 +386,28 @@ export function human(browser, tab, opts = {}) {
   }
 
   const channelStuck = () => (loadState().global.channelStuckUntil || 0) > Date.now();
+  const wheelStuck = () => (loadState().global.wheelStuckUntil || 0) > Date.now();
+
+  // 通道被标成「卡住」时，用一个无害的 Shift 探一下：页面收到了就说明已经恢复，把卡住的标记清掉。
+  // 以前一卡就让所有逛手等 11~15 分钟；实测多数时候只是页面在翻页途中被切到了后台，回到前台后输入马上就通。
+  // 探不到就保持卡住的标记（真卡住时发出的点击可能迟到执行，不能发）。Shift 迟到了也无害
+  async function recoverChannel() {
+    if (!channelStuck() && !wheelStuck()) return true;
+    if (!(await awake())) return false;
+    const before = await probe("keydown");
+    await Promise.race([tab.cua.keypress({ keys: ["Shift"] }).catch(() => {}), sleep(5000)]);
+    await sleep(320);
+    const k = await probe("keydown");
+    const ok = !!(k && k.trusted && k.age < 7500 && (!before || k.age < before.age));
+    if (ok) {
+      const st = loadState();
+      st.global.channelStuckUntil = 0;
+      st.global.wheelStuckUntil = 0;
+      saveState(st);
+      counters.recoveries += 1;
+    }
+    return ok;
+  }
   const markStuck = (channelMs, wheelMs) => {
     const st = loadState();
     st.global.channelStuckUntil = Date.now() + channelMs;
@@ -353,9 +418,10 @@ export function human(browser, tab, opts = {}) {
   // 用真实滚轮拨一下（px 是想滚的像素，正数向下）。
   // 通道卡住时不发：卡住期间发出的输入不会消失，可能在恢复后「迟到」执行。
   async function wheelBurst(px) {
-    const st = loadState();
-    if ((st.global.channelStuckUntil || 0) > Date.now()) return { ok: false, why: "channel-stuck" };
-    if ((st.global.wheelStuckUntil || 0) > Date.now()) return { ok: false, why: "wheel-known-stuck" };
+    if (channelStuck() || wheelStuck()) {
+      // 先探一下是不是已经恢复了
+      if (!(await recoverChannel())) return { ok: false, why: channelStuck() ? "channel-stuck" : "wheel-known-stuck" };
+    }
     if (!(await awake())) return { ok: false, why: "page-not-rendering" };
     await installProbe(); // 没调过 arrive() 时页面里还没有探针：先装上，不然滚轮发出去了也没法确认，会被误判成没送到
     await settle();
@@ -551,7 +617,14 @@ export function human(browser, tab, opts = {}) {
       checkBudget("nav");
       counters.navs += 1;
       saveCounters();
-      await tab.goto(url);
+      // 导航也在回合里做：先把自己的标签页切到前台，别人的滚轮翻页不会被打断
+      await withTurn(async () => {
+        try {
+          await tab.goto(url);
+        } catch {
+          /* 页面正在跳转时可能报错，下面等它可读 */
+        }
+      });
       await waitReady(tab);
       await api.arrive();
     },
@@ -627,26 +700,33 @@ export function human(browser, tab, opts = {}) {
     async clickRaw(x, y, { verify = true, hrefHint = "" } = {}) {
       checkBudget("click");
       await checkBlocked();
-      // 通道卡住期间不发点击（迟到的点击可能落在不该点的地方）。先在回合之外等，最多 20 秒，不占着别人的回合
-      const tw = Date.now();
-      while (channelStuck() && Date.now() - tw < 20000) await sleep(ri(3000, 6000));
+      // 通道卡住期间不发点击（迟到的点击可能落在不该点的地方）。先探一下是不是已经恢复了，没恢复就返回 channel-stuck
       return withTurn(async () => {
-        if (channelStuck() || Date.now() < tabStuckUntil) {
+        // 通道被标成卡住时先探一下；探通了就当作下面的通道探测已通过（刚按过键，紧接着再按一次会分不清是不是新收到的）
+        const recovered = (channelStuck() || wheelStuck()) ? await recoverChannel() : false;
+        if ((channelStuck() || wheelStuck()) && !recovered) {
+          counters.degradedClicks += 1;
+          return { delivered: false, why: "channel-stuck" };
+        }
+        if (Date.now() < tabStuckUntil) {
           counters.degradedClicks += 1;
           return { delivered: false, why: "channel-stuck" };
         }
         // 没调过 arrive() 时页面里还没有探针：先装上
         await installProbe();
         // 探一下通道：按一下 Shift（无害），页面要收到真实的按键才继续
-        const kb = await probe("keydown");
-        try {
-          await tab.cua.keypress({ keys: ["Shift"] });
-        } catch {
-          /* ignore */
-        }
-        await sleep(320);
-        const ka = await probe("keydown");
-        if (!(ka && ka.trusted && ka.age < 2500 && (!kb || ka.age < kb.age))) {
+        const kb = recovered ? null : await probe("keydown");
+        const ka = recovered ? { trusted: true, age: 0 } : (async () => {
+          try {
+            await tab.cua.keypress({ keys: ["Shift"] });
+          } catch {
+            /* ignore */
+          }
+          await sleep(320);
+          return probe("keydown");
+        })();
+        const got = await ka;
+        if (!(got && got.trusted && got.age < 2500 && (!kb || got.age < kb.age))) {
           // 探针没送到：这个页面暂时收不到真实按键。只给这个标签页记 30 秒，不连累别的逛手
           tabStuckUntil = Date.now() + 30000;
           counters.degradedClicks += 1;
@@ -786,13 +866,18 @@ export function human(browser, tab, opts = {}) {
       });
     },
 
-    // 关掉当前标签页
+    // 关掉当前标签页（关掉后前台会换给别的标签页，所以也在回合里做）
     async close() {
       try {
-        await tab.close();
+        await withLock(() => tab.close());
       } catch {
         /* ignore */
       }
+    },
+
+    // 新开一个自己的标签页并打开网址（在回合里做）
+    openTab(url) {
+      return openTab(browser, url);
     },
 
     // 页面现在在不在渲染（也就是浏览器面板有没有显示）。派逛手之前，主会话先用它确认面板是显示着的
@@ -831,6 +916,7 @@ export function human(browser, tab, opts = {}) {
         wheelHangs: counters.wheelHangs,
         renderWaits: counters.renderWaits,
         panelReopens: counters.panelReopens,
+        recoveries: counters.recoveries,
         clicksNotDelivered: counters.degradedClicks,
         realInput: counters.jsScrolls === 0 && counters.degradedClicks === 0 ? "全部是真实输入" : "部分退回了脚本操作（见各项计数）",
       };

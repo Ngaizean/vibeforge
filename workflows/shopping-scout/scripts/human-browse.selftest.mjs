@@ -5,7 +5,7 @@
 //
 // 用法（在终端里；每个场景一个独立进程，模拟「每次调用都是全新环境」）：
 //   cd ~/.agents/skills/shopping-scout/scripts
-//   for s in A B C D E F G H I J K L M N O P Q R; do
+//   for s in A B C D E F G H I J K L M N O P Q R U V W X Y Z; do
 //     T=$(mktemp -d); HB_MOD=$PWD/human-browse.mjs TMPDIR=$T node human-browse.selftest.mjs $s || echo "场景 $s 没过"
 //   done
 // （A、B 要共用同一个 TMPDIR 才能验证计数跨进程保留：B 读的是 A 落盘的结果，跑的时候把 A、B 放在同一个 T 下。）
@@ -16,6 +16,8 @@
 //       ｜ I 通道卡住时先在回合外等 ｜ J 两个平台交错动作，计数互不覆盖 ｜ K/L 不先 arrive 就翻页、就点击
 //       ｜ M rendering() 判断页面在不在渲染 ｜ N 重新打开面板后页面还是不渲染时停下 ｜ O 面板显示时照常翻页
 //       ｜ P 面板被关掉时自动重新打开并用真实滚轮 ｜ Q 打不开面板时停下不用脚本滚动 ｜ R showPanel()
+//       ｜ U 隔了一小时的旧计数从头数 ｜ V 不同任务的计数各记各的 ｜ W 开新标签页、导航、关标签页都拿着回合锁 ｜ X 取回标签页也拿着回合锁
+//       ｜ Y 滚轮挂住后一探就恢复 ｜ Z 真卡住时探不到就不发点击
 // 测试里的状态目录用的是 TMPDIR 环境变量指向的位置，不会碰真实的状态文件。
 
 import vm from "node:vm";
@@ -54,12 +56,12 @@ function makeWorld(o = {}) {
     cua: {
       keypress: async ({ keys }) => {
         st.keypresses.push(keys);
-        if (o.keyDelivers !== false) fire("keydown", { isTrusted: true });
+        if (o.keyDelivers !== false && !o.noKeys) fire("keydown", { isTrusted: true });
         if (keys[0] === "Backspace" && o.clearByKey !== false) { input.value = ""; st.searchValue = ""; }
       },
       move: async () => { st.moves += 1; fire("mousemove", { isTrusted: true }); },
       click: async ({ x, y }) => { fire("mousedown", { isTrusted: true }); st.clicks.push([x, y]); if (o.opensNewTab) st.newTab = true; },
-      scroll: async ({ scrollY: sy }) => { fire("wheel", { isTrusted: true, deltaY: (sy || 0) * 2 }); window.scrollY += Math.abs(sy || 0) * 1.57; },
+      scroll: ({ scrollY: sy }) => { if (o.hangFirstWheel && !st.hung) { st.hung = true; return new Promise(() => {}); } fire("wheel", { isTrusted: true, deltaY: (sy || 0) * 2 }); window.scrollY += Math.abs(sy || 0) * 1.57; return Promise.resolve(); },
     },
     playwright: { evaluate: run(), locator: () => ({ fill: async (v) => { input.value = v; st.searchValue = v; st.fillCalls += 1; }, type: async (t) => { input.value += t; st.searchValue += t; } }) },
   };
@@ -223,6 +225,78 @@ if (scenario === "P" || scenario === "Q" || scenario === "R") {
     const b = await h.showPanel();
     check("rendering() 带上面板状态", a.ok === false && a.pane === true, a);
     check("showPanel()：重新打开面板后页面开始渲染", b.ok === true && b.frames >= 10 && b.pane === true, b);
+  }
+}
+if (scenario === "U" || scenario === "V" || scenario === "W" || scenario === "X" || scenario === "Y" || scenario === "Z") {
+  const lockPath = path.join(os.tmpdir(), "human-browse", "turn.lock");
+  const siteFile = (task) => path.join(os.tmpdir(), "human-browse", "site-" + encodeURIComponent(SITE + (task ? "-" + task : "")) + ".json");
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  if (scenario === "U") {
+    // 旧计数：两小时前开始、两小时前最后一次动作 → 应当从头数
+    fs.writeFileSync(siteFile(""), JSON.stringify({ clicks: 5, navs: 1, scrolls: 9, started: Date.now() - 2 * 3600 * 1000, lastSeen: Date.now() - 2 * 3600 * 1000 }));
+    const a = human(makeWorld().browser, makeWorld().tab, { site: SITE }).status();
+    check("隔了两小时的旧计数不再接着数（新任务从头开始）", a.clicks === 0 && a.navigations === 0 && a.minutes === 0, a);
+    // 旧计数：20 分钟前开始、5 分钟前还有动作 → 应当接着数
+    fs.writeFileSync(siteFile(""), JSON.stringify({ clicks: 5, navs: 1, scrolls: 9, started: Date.now() - 20 * 60 * 1000, lastSeen: Date.now() - 5 * 60 * 1000 }));
+    const b = human(makeWorld().browser, makeWorld().tab, { site: SITE }).status();
+    check("5 分钟前还在动的计数接着数", b.clicks === 5 && b.minutes === 20, b);
+  } else if (scenario === "V") {
+    const x = makeWorld();
+    // 任务名故意很长、只有最后一个字不同：编码后前 60 个字符完全相同（2026-12-13 踩过的坑）
+    const longA = "车载快充车充线主会话亲自核对价格的第一次"; const longB = longA.slice(0, -1) + "二";
+    const h1 = human(x.browser, x.tab, { site: SITE, task: longA });
+    await h1.arrive();
+    await h1.click(300, 400);
+    const h2 = human(x.browser, x.tab, { site: SITE, task: longB });
+    const h3 = human(x.browser, x.tab, { site: SITE, task: longA });
+    check("同一个平台、名字很长的不同任务计数各记各的", h2.status().clicks === 0 && h3.status().clicks === 1, { 任务乙: h2.status().clicks, 任务甲: h3.status().clicks });
+  } else if (scenario === "Y" || scenario === "Z") {
+    // 第一次滚轮命令挂住（页面在翻页途中被切到了后台）
+    const x = makeWorld({ hangFirstWheel: true });
+    const h = human(x.browser, x.tab, { site: SITE });
+    await h.arrive();
+    try { await h.read(1); } catch (e) { /* 这里只关心后面的恢复 */ }
+    const st = JSON.parse(fs.readFileSync(path.join(os.tmpdir(), "human-browse", "state.json"), "utf8")).global;
+    check("滚轮挂住后，通道被标成卡住", (st.channelStuckUntil || 0) > Date.now(), st);
+    const y = makeWorld(scenario === "Z" ? { noKeys: true } : {});
+    const h2 = human(y.browser, y.tab, { site: SITE });
+    await h2.arrive();
+    const r = await h2.click(300, 400);
+    const after = JSON.parse(fs.readFileSync(path.join(os.tmpdir(), "human-browse", "state.json"), "utf8")).global;
+    if (scenario === "Y") {
+      check("真卡住已过去时：一探就恢复，点击照常发出", r.delivered === true && y.st.clicks.length === 1, { r, sent: y.st.clicks.length });
+      check("卡住的标记已清掉，记了 1 次恢复", !(after.channelStuckUntil > Date.now()) && !(after.wheelStuckUntil > Date.now()) && h2.status().recoveries === 1, { after, recoveries: h2.status().recoveries });
+      const parts = await h2.read(1);
+      check("恢复后翻页用的又是真实滚轮", parts.length >= 3 && parts.every((p) => p.ok && p.how === "wheel"), parts.map((p) => p.how + ":" + p.moved));
+    } else {
+      check("真卡住时：探不到就不发点击，返回 channel-stuck", r.delivered === false && r.why === "channel-stuck" && y.st.clicks.length === 0, { r, sent: y.st.clicks.length });
+      check("卡住的标记保持不变", (after.channelStuckUntil || 0) > Date.now(), after);
+    }
+  } else if (scenario === "X") {
+    const x = makeWorld();
+    let getLock = null;
+    x.browser.tabs.get = async () => { getLock = fs.existsSync(lockPath); return x.tab; };
+    const mod = await import(pathToFileURL(MOD).href);
+    const t = await mod.getTab(x.browser, x.tab.id);
+    check("取回标签页时拿着回合锁，取完释放", getLock === true && t === x.tab && !fs.existsSync(lockPath), { 取的时候有锁: getLock });
+  } else {
+    const x = makeWorld();
+    const h = human(x.browser, x.tab, { site: SITE });
+    let newTabLock = null;
+    x.browser.tabs.new = async () => { newTabLock = fs.existsSync(lockPath); const t2 = makeWorld().tab; t2.id = "T-new"; return t2; };
+    const t2 = await h.openTab("https://example.com/second");
+    check("开新标签页时拿着回合锁，开完释放", newTabLock === true && !fs.existsSync(lockPath), { 开的时候有锁: newTabLock });
+    check("返回的是新标签页，网址已打开", !!t2 && t2.id === "T-new" && (await t2.url()).includes("second"));
+    const mod = await import(pathToFileURL(MOD).href);
+    const t3 = await mod.openTab(x.browser, "https://example.com/third");
+    check("还没有 h 实例时也能用 openTab（引导代码里导入的那个）", !!t3 && (await t3.url()).includes("third") && !fs.existsSync(lockPath));
+    let navLock = null;
+    const origGoto = x.tab.goto; x.tab.goto = async (u) => { navLock = fs.existsSync(lockPath); await origGoto(u); };
+    await h.nav("https://example.com/nav");
+    check("导航时拿着回合锁", navLock === true && (await x.tab.url()).includes("nav"));
+    let closeLock = null; x.tab.close = async () => { closeLock = fs.existsSync(lockPath); };
+    await h.close();
+    check("关标签页时拿着回合锁，关完释放", closeLock === true && !fs.existsSync(lockPath));
   }
 }
 const bad = out.filter((x) => !x).length;
